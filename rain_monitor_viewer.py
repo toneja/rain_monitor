@@ -32,6 +32,7 @@ from matplotlib.figure import Figure
 # ---------------------------------------------------------------------------
 
 # Color-blind-safe palette (Okabe-Ito)
+BOX_BROWN = "#9c6b3f"  # air readings from the BME680 inside the box
 BLUE, ORANGE, GREEN, RED, PURPLE, SKY, GRAY = (
     "#0072B2",
     "#E69F00",
@@ -109,7 +110,7 @@ def load_log(path, utc_offset_h=0.0):
     if "state" not in d and "class" in d:
         d["state"] = d["class"]
     for c in d.columns:
-        if c not in ("date", "time", "state", "class", "source"):
+        if c not in ("date", "time", "state", "class", "source", "air_sensor"):
             d[c] = pd.to_numeric(d[c], errors="coerce")
     d = d[d["mv"].notna()].reset_index(drop=True)
 
@@ -146,6 +147,19 @@ def load_log(path, utc_offset_h=0.0):
     d["rain_mm_cum"] = d["tips"].cumsum() * 0.1
     d.attrs["has_gauge"] = bool(d["tips"].sum() > 0 or "tips_total" in d)
     d.attrs["has_air"] = bool(d["temp_c"].notna().any())
+
+    # Which sensor gave the air readings. Logs from before the SHT31 existed have no
+    # air_sensor column: their readings all came from the BME680 inside the box.
+    if "air_sensor" in d:
+        src = d["air_sensor"].astype(str).str.strip().str.upper()
+        d["air_sensor"] = src.map({"SHT31": "SHT31", "BME680": "BME680"}).fillna("none")
+        d.attrs["air_sensor_logged"] = True
+    else:
+        d["air_sensor"] = np.where(d["temp_c"].notna(), "BME680", "none")
+        d.attrs["air_sensor_logged"] = False
+    d.attrs["air_share"] = {
+        k: float((d["air_sensor"] == k).mean()) for k in ("SHT31", "BME680", "none")
+    }
 
     d["state"] = (
         d["state"].astype(str).str.upper().where(d["state"].notna(), "")
@@ -281,6 +295,50 @@ def state_runs(d):
             start = i
 
 
+def air_source_text(d, short=False):
+    """Which sensor the air readings came from, in words."""
+    share = d.attrs["air_share"]
+    sht, bme = share["SHT31"], share["BME680"]
+    if sht > 0 and bme > 0:
+        return (
+            f"SHT31 for {sht * 100:.0f}% of the log, BME680 (in the box) the rest"
+            if short
+            else f"SHT31 (shielded) for {sht * 100:.0f}% of the log; BME680 (in the sealed box) for {bme * 100:.0f}%"
+        )
+    if sht > 0:
+        return "SHT31" if short else "SHT31 (shielded outdoor sensor)"
+    if d.attrs["air_sensor_logged"]:
+        return (
+            "BME680 in the sealed box"
+            if short
+            else "BME680 inside the sealed box (the SHT31 was not used)"
+        )
+    return (
+        "BME680 in the sealed box"
+        if short
+        else "BME680 inside the sealed box (older log: no sensor column)"
+    )
+
+
+def air_lines(ax, d, column, **kw):
+    """Plots an air column, drawing the readings of each sensor in its own style."""
+    label = kw.pop("label", column)
+    color = kw.pop("color", ORANGE)
+    sht = d[column].where(d["air_sensor"] == "SHT31")
+    bme = d[column].where(d["air_sensor"] == "BME680")
+    if sht.notna().any():
+        ax.plot(d["t"], sht, color=color, label=f"{label} (SHT31)", **kw)
+    if bme.notna().any():
+        ax.plot(
+            d["t"],
+            bme,
+            color=BOX_BROWN if color == ORANGE else color,
+            alpha=0.75,
+            label=f"{label} (BME680, in box)",
+            **kw,
+        )
+
+
 def summary_text(d, events):
     dt = d.attrs["dt"]
     hours = len(d) * dt / 3600
@@ -333,8 +391,9 @@ def summary_text(d, events):
             f"  leaf only     {len(events) - both}   (light rain or drizzle the gauge missed, or false alarms)"
         )
     L.append("")
-    L.append("AIR (the sensor box, not the open air)")
+    L.append("AIR")
     if d.attrs["has_air"]:
+        L.append(f"  Sensor        {air_source_text(d)}")
         L.append(
             f"  Temperature   {d['temp_c'].min():.1f} to {d['temp_c'].max():.1f} degC"
         )
@@ -419,8 +478,8 @@ def narrative(d, events):
             )
     if d.attrs["has_air"]:
         out.append(
-            f"The air in the sensor box ranged from {d['temp_c'].min():.1f} to {d['temp_c'].max():.1f} degC "
-            f"({d['dd'].iloc[-1] - d['dd'].iloc[0]:.1f} degree-days above 0 degC)."
+            f"The air temperature ({air_source_text(d, short=True)}) ranged from {d['temp_c'].min():.1f} to "
+            f"{d['temp_c'].max():.1f} degC ({d['dd'].iloc[-1] - d['dd'].iloc[0]:.1f} degree-days above 0 degC)."
         )
     gaps = int((np.diff(d["uptime_s"]) > 2.5 * dt).sum())
     if gaps:
@@ -447,8 +506,8 @@ CAPTIONS = {
     "at the gauge, further right = a more jumpy leaf reading. Right: the same thing hour by hour.",
     "Day by hour": "One row per day, one box per hour (your local time). Sand = dry, light blue = wet, blue = raining, "
     "white = no data. Orange dots are gauge tips (bigger = more). The bars show each day's rainfall.",
-    "Temperature and degree-days": "Top: air temperature and dew point inside the sensor box; when the two lines meet, "
-    "dew is possible. Bottom: degree-days above 0 degC, added up over the log.",
+    "Temperature and degree-days": "Top: air temperature and dew point (orange = the shielded SHT31 sensor, brown = the "
+    "BME680 inside the box, used when the SHT31 is missing); when the two lines meet, dew is possible. Bottom: degree-days above 0 degC, added up over the log.",
     "Tune the detector": "For anyone adjusting the firmware. Move a slider and the leaf-only rain test is replayed on "
     "this log. Blue shading = the leaf says it is raining; compare it with the orange gauge ticks.",
 }
@@ -521,7 +580,7 @@ HELP = [
             ),
             (
                 "bullet",
-                "Orange ticks or dots: a rain gauge tip (0.1 mm). Orange line: the running rainfall total, or the temperature.",
+                "Orange ticks or dots: a rain gauge tip (0.1 mm). Orange line: the running rainfall total, or the air temperature from the SHT31 sensor. Brown line: air temperature from the BME680 inside the box (used when the SHT31 is missing).",
             ),
             (
                 "bullet",
@@ -601,6 +660,13 @@ HELP = [
                 "air temperature is to it (small depression), the more likely dew is.",
             ),
             ("term", "RH", "Relative humidity of the air, in percent."),
+            (
+                "term",
+                "SHT31 and BME680",
+                "The two air sensors. The SHT31 is the shielded outdoor one and is used whenever it is "
+                "working. If it is missing or stops answering, the logger falls back to the BME680 "
+                "inside the box. The 'air_sensor' column in the CSV records which one each row used.",
+            ),
         ],
     ),
     (
@@ -685,8 +751,10 @@ HELP = [
         "Temperature and degree-days",
         "Temperature and degree-days tab",
         [
-            "The temperature is the air inside the sealed sensor box, so it reads warmer than the open air in sun and lags the "
-            "weather. Treat it, and the degree-days built from it, as a rough guide until a shielded outdoor sensor is fitted.",
+            "Orange is the shielded SHT31 sensor, which reads the open air. Brown is the BME680 inside the sealed box, which "
+            "the logger uses only when the SHT31 is missing or not answering. The box reads warmer than the open air in sun and "
+            "lags the weather, so treat brown stretches, and the degree-days built from them, as a rough guide. "
+            "The title above the chart says how much of the log came from each sensor.",
             "Degree-days restart at zero every time the logger is switched on. The small bar chart shows degree-days per day.",
         ],
     ),
@@ -729,7 +797,7 @@ HELP = [
             ),
             (
                 "bullet",
-                "The air temperature, humidity and dew point come from a sensor in a sealed box and are only a rough guide.",
+                "Air readings from the BME680 (brown lines, 'BME' on the logger's display) come from inside a sealed box and are only a rough guide. The SHT31 (orange, 'SHT') is the one to trust.",
             ),
             (
                 "bullet",
@@ -847,14 +915,14 @@ def plot_timeline(fig, d):
     )
 
     if d.attrs["has_air"]:
-        a4.plot(d["t"], d["temp_c"], color=ORANGE, lw=1, label="temperature")
+        air_lines(a4, d, "temp_c", lw=1, label="temperature")
         a4.plot(
             d["t"],
             d["dewpt_c"],
             color=ORANGE,
-            lw=1,
+            lw=0.8,
             ls="--",
-            alpha=0.7,
+            alpha=0.5,
             label="dew point",
         )
         a4.set_ylabel("degC")
@@ -1066,7 +1134,7 @@ def plot_temperature(fig, d):
         2, 1, sharex=True, gridspec_kw=dict(height_ratios=[1.3, 1], hspace=0.12)
     )
     a1.axhline(0, color=GRAY, lw=0.8)
-    a1.plot(d["t"], d["temp_c"], color=ORANGE, lw=1.1, label="temperature (in the box)")
+    air_lines(a1, d, "temp_c", lw=1.1, label="temperature")
     a1.plot(d["t"], d["dewpt_c"], color=SKY, lw=1, ls="--", label="dew point")
     a1.fill_between(
         d["t"],
@@ -1078,7 +1146,9 @@ def plot_temperature(fig, d):
     )
     a1.set_ylabel("degC")
     a1.set_title(
-        "air temperature (the BME680 inside the sealed box, so a rough guide only)"
+        f"air temperature: {air_source_text(d, short=True)}"
+        + ("" if d.attrs["air_share"]["SHT31"] > 0 else " (a rough guide only)"),
+        fontsize=10,
     )
     a1.legend(loc="upper left", ncol=3)
     a2.plot(d["t"], d["dd"], color=GREEN, lw=1.8)

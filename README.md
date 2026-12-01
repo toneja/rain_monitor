@@ -17,7 +17,8 @@ The rain and wetness logic (v8, extended in v10) is deliberately simple: a **lev
 - 16-bit leaf wetness measurement through an Adafruit ADS1115, in millivolts of sensor output
 - Wet/dry from the sensor's height above a dry baseline it learns itself (no calibration endpoints), and rain from a rise of a few mV in 10 minutes or a gauge tip: **RAIN**, **WET** (rain stopped, leaf still wet), **DEW** (wet with no rain seen), **DRY**
 - Wet duration, dry duration, time since last rain, and cumulative wet time
-- Air temperature, humidity and dew point from a BME680 (logged for context, not used to classify)
+- Air temperature, humidity and dew point from a shielded Adafruit SHT31-D when it is present and working, otherwise from the BME680 inside the box. The sensor used is shown on the display and recorded in every CSV row (logged for context, not used to classify)
+- A plain-language diary file (`RAINLOG.TXT`) on the SD card: one entry per start-up, an hourly note, and a line for anything notable
 - Cumulative degree-days above 0 degC (`DEGREE_DAY_BASE_C`), integrated every sample from the air temperature and logged as `degree_days`. Not saved across resets
 - Tipping bucket rain gauge (TR-525M) on `WB_IO3`: interrupt-driven tip counting with debounce, logged as tips per sample, running total, rainfall in mm and time since the last tip. A tip also counts as a rain signal for the state logic
 - UTC timestamps from a u-blox GPS on every row: startup blocks until the GPS has the date and time, and the OLED shows `Waiting for GPS fix` with the satellite count and time waited
@@ -38,6 +39,7 @@ The rain and wetness logic (v8, extended in v10) is deliberately simple: a **lev
 | Activity rain signal and GPS wait (v10) | Replayed offline against three logs; GPS wait checked in a desktop test build only, not yet run live |
 | TR-525M rain gauge | Logged live in `WET0003.CSV` (one tip). Tip counting and debounce are also checked in a desktop test build |
 | RAK3312 (ESP32-S3) build | Not yet. The sketch compiles for both cores in a desktop test build with stand-in libraries; the NimBLE calls were written from the library's 2.x documentation and have not been compiled against the real libraries or run on hardware |
+| SHT31-D air sensor, air-sensor fallback and `RAINLOG.TXT` diary | Not yet. Checked in a desktop test build with simulated sensors (SHT31 present, failing and recovering, missing; no card at start-up); not run on hardware |
 | RAK1921 OLED | Not yet |
 | microSD logging | Not yet |
 
@@ -47,8 +49,10 @@ The rain and wetness logic (v8, extended in v10) is deliberately simple: a **lev
 |---|---|---|
 | RAK4631 **or** RAK3312 WisBlock Core + base board | MCU, BLE | nRF52840 (RAK4631) or ESP32-S3 (RAK3312). One sketch builds for both |
 | METER PHYTOS31 | Leaf wetness | Analog output, ratiometric to its supply |
-| Adafruit ADS1115 | 16-bit ADC | I2C address `0x48` |
-| RAK1906 | Temperature / humidity (BME680) | I2C address `0x76` |
+| [Adafruit ADS1115](https://www.adafruit.com/product/1085) | 16-bit ADC | I2C address `0x48` |
+| Adafruit SHT31-D | Temperature / humidity, shielded outdoor sensor. **Optional**: if it is missing or fails, the BME680 is used instead | I2C address `0x44` (`0x45` if its ADR pad is tied high) |
+| RAK1906 | Temperature / humidity (BME680), inside the box. Fallback air sensor | I2C address `0x76` |
+| RAK13009 | Qwiic connector: the ADS1115 and SHT31-D connect to the base board through it | |
 | RAK1921 | 128x64 OLED (SSD1306) | I2C |
 | RAK15002 | microSD | |
 | u-blox GNSS module | UTC time | I2C, e.g. RAK12500 |
@@ -78,11 +82,17 @@ PHYTOS31   supply  -> 3V3_S
 
 ADS1115    VDD     -> 3V3_S
            GND     -> GND
-           SDA/SCL -> WisBlock I2C bus
+           SDA/SCL -> WisBlock I2C bus, through the RAK13009 Qwiic connector
+
+SHT31-D    VIN     -> same 3.3 V pin as the ADS1115
+           GND     -> same GND pin
+           SDA/SCL -> same SDA and SCL pins as the ADS1115 (shared I2C bus)
 
 TR-525M    reed switch lead 1 -> WB_IO3
            reed switch lead 2 -> GND
 ```
+
+**Connecting the SHT31-D.** The ADS1115 board is connected to the base board with a Qwiic cable plugged into the RAK13009. The SHT31-D joins the same bus: solder its four wires to a Qwiic cable (cut to length, or a Qwiic cable with one end removed) and connect them to the matching four ADS1115 pins. Qwiic colors are **black = GND, red = 3.3 V, blue = SDA, yellow = SCL**. The two boards then share the bus and power, so the SHT31-D needs nothing else. Every device on the bus has its own address (SHT31 `0x44`, ADS1115 `0x48`, OLED `0x3C`, BME680 `0x76`, GPS `0x42`), so they do not clash. Keep the cable short (under about 1 m) or the I2C signal degrades, and mount the sensor in a ventilated radiation shield, out of direct sun and rain. The SHT31-D's heater stays off.
 
 The reed switch has no polarity. The sketch turns on the pin's internal pull-up, so no external resistor is needed. Check which two of the gauge's wires are the switch against its manual.
 
@@ -96,6 +106,7 @@ The reed switch has no polarity. The sketch turns on the pin's internal pull-up,
 2. Install these libraries from the Library Manager:
    - Adafruit ADS1X15
    - U8g2
+   - Adafruit SHT31 Library
    - Adafruit BME680 Library (and Adafruit Unified Sensor)
    - SparkFun u-blox GNSS Arduino Library
    - **RAK3312 only:** NimBLE-Arduino, version 2.x
@@ -131,6 +142,9 @@ All tunables are at the top of the sketch. Millivolt values are the sensor's out
 | `MAX_PERIPHERALS` | 4 | Bluetooth peripherals the logger stays connected to |
 | `RAIN_HISTORY_HOURS` | 24 | Window for the rain total in the broadcast |
 | `DEGREE_DAY_BASE_C` | 0 | Degree-days count air temperature above this |
+| `SHT31_I2C_ADDRESS` | `0x44` | Use `0x45` if the SHT31-D's ADR pad is tied high |
+| `SHT_RETRY_MS` | 60000 | How often a missing or failed SHT31 is looked for again (the BME680 is used meanwhile) |
+| `NOTES_STATUS_MINUTES` | 60 | How often a status note is added to the diary file |
 | `GPS_RESYNC_MINUTES` | 360 | How often the sleeping GPS wakes to correct the internal clock |
 | `GPS_RETRY_MINUTES` | 30 | Sleep time before trying again after a wake-up found no fix |
 | `GPS_SYNC_TIMEOUT_S` | 180 | How long a wake-up waits for the time before giving up |
@@ -202,7 +216,11 @@ A tip counts as a rain signal (`rain_sig` bit 2) and restarts `since_rain_s`. A 
 
 ### Dew vs the air sensor
 
-The BME680 is inside a sealed enclosure, so its temperature and humidity do not match the air at the leaves, and **no classification uses it**. It is logged for context only. Once a shielded sensor (e.g. SHT31) is mounted at canopy height, a humidity or dew-point check can be added.
+The air readings are logged for context only: **no classification uses them**.
+
+Which sensor supplies them is decided automatically. If the shielded SHT31-D is present and giving sensible values, its readings are used. If it is not detected at start-up, or stops answering, the BME680 inside the sealed box is used instead (its readings run warm in sun and lag the weather, so treat them as a rough guide). A missing SHT31 is looked for again every `SHT_RETRY_MS`, so one that is plugged in later, or recovers, is picked up without a restart. Only the sensor in use is read, to save power. If neither answers, the air columns are `nan`.
+
+You can see which one is in use in three places: the end of OLED row 0 (`SHT` or `BME`), the `air_sensor` column of every CSV row, and the viewer (orange lines for the SHT31, brown for the BME680, and the share of each in the Overview).
 
 This is a heuristic from one leaf sensor. It cannot distinguish every case (see Limitations).
 
@@ -212,7 +230,7 @@ This is a heuristic from one leaf sensor. It cannot distinguish every case (see 
 
 | Row | Shows | Example |
 |---|---|---|
-| 0 | State, warnings, connected BLE peripherals | `RAIN !GPS P2` |
+| 0 | State, warnings, connected BLE peripherals, air sensor in use (`SHT` = SHT31, `BME` = BME680, `--` = none) | `RAIN !GPS P2 SHT` |
 | 1 | Leaf reading and baseline, in mV | `542 mV base 354` |
 | 2 | Temp, RH, dew point | `14.2C 95% dp13.5` |
 | 3 | Time wet or dry | `Wet for 1h 12m` |
@@ -220,6 +238,8 @@ This is a heuristic from one leaf sensor. It cannot distinguish every case (see 
 | 5 | Rain gauge total and time since its last tip | `Gauge 12.3mm 4m 05s` |
 
 Warnings on row 0: `!SD` means there is no card logging (missing, removed, or failed to start), `!GPS` means the clock was never set from the GPS (it should not appear in normal use).
+
+At the end of start-up a summary is shown for four seconds: which air sensor is in use (`Air: SHT31 (in use)`, `Air: BME680 (no SHT31)` or `Air: no sensor found`), the log file name or `SD: no card`, GPS satellites and Bluetooth status.
 
 While waiting for the GPS at startup the display shows `Waiting for GPS fix`, the number of satellites in view, and how long it has been waiting. Nothing is logged until the fix arrives.
 
@@ -229,6 +249,38 @@ The RAK15002 card-detect switch (WB_IO6) is watched continuously. A device boote
 
 
 Each sample produces one CSV row. Serial (debug builds only) prints the header at boot. Every boot starts a **new SD file** (`RAIN0001.CSV`, `RAIN0002.CSV`, ...) with the header as its first line; existing files are never appended to. In debug builds the chosen name is printed on Serial at startup (`# Logging to WET0003.CSV`). File names use the 8.3 format so they work with any SD library. Lines starting with `#` on Serial are status messages, not data.
+
+### Diary file (`RAINLOG.TXT`)
+
+Besides the CSV data files, the logger keeps a plain-language diary on the card, written for people rather than for programs. It is **one file for all start-ups**: new entries are always added at the end, and it is never erased. It contains:
+
+- **A block at every start-up** with the date and time, why it restarted (power switched on, power dipped, software crash, watchdog reset, reset button), the program and board, **which CSV file this run is writing**, the GPS location (latitude, longitude, altitude, accuracy, a map link), and the state of every part: leaf sensor, which air sensor is in use, SHT31, BME680, rain gauge, GPS, display, memory card and Bluetooth.
+- **An hourly note** (`NOTES_STATUS_MINUTES`): leaf state, air reading and which sensor gave it, rain in the last 24 hours, time since rain, receivers connected, and how long the monitor has been running.
+- **A line when something notable happens**: the leaf state changes (rain started, leaf dried, dew), the air sensor changes between SHT31 and BME680, a Bluetooth receiver connects or drops, the GPS re-syncs the clock or cannot find the time, and a memory card is put back (with the CSV file it now writes to). A card removal cannot be written to the card, so it is reported when the card returns.
+
+Times are UTC. If no card is in at start-up, the start-up block is written when a card is first inserted, with a note saying so. Example:
+
+```
+==================================================================
+RAIN MONITOR STARTED
+  Started              : 2026-11-13 05:06:07 UTC
+  Why it started       : power was switched on or reconnected
+  Program              : Rain Monitor for the RAK3312, built Dec  1 2026 00:56:43
+  Measurements go to   : RAIN0012.CSV  (one row every 10 seconds)
+  Location (GPS)       : 38.40123 N, 122.81234 W, 85 m above sea level, accurate to about 3 m
+                         9 satellites. Map: https://maps.google.com/?q=38.40123,-122.81234
+  Sensors:
+    Leaf wetness       : working (reading 360 mV)
+    Air sensor in use  : SHT31 (the shielded sensor): 18.0 C, 70 % humidity
+    SHT31 (shielded)   : working
+    BME680 (in box)    : working
+    ...
+==================================================================
+[2026-11-13 05:26:17 UTC] Air sensor changed. Now using: BME680 (inside the box, so less accurate): 24.5 C, 40 % humidity.
+[2026-11-13 06:06:17 UTC] Hourly check: leaf DRY (360 mV); air 18.0 C, 70 % (SHT31); rain in last 24 h 0.0 mm; ...
+```
+
+The "why it started" line is a best guess from the processor's reset flags (the nRF52840 cannot distinguish a power dip from a normal power-on). The GPS position is refreshed only when the GPS is awake, at start-up and at each clock re-sync.
 
 ### Bluetooth broadcast
 
@@ -252,7 +304,7 @@ Both cores behave the same way on the air (Nordic UART service, one `\r\n`-termi
 ## CSV reference
 
 ```
-date,time,uptime_s,mv,state,baseline_mv,above_base_mv,rise10m_mv,activity_mv,rain_sig,wet_dur_s,since_wet_s,since_rain_s,wet_total_s,temp_c,rh_pct,dewpt_c,tips,tips_total,rain_mm,since_tip_s,degree_days
+date,time,uptime_s,mv,state,baseline_mv,above_base_mv,rise10m_mv,activity_mv,rain_sig,wet_dur_s,since_wet_s,since_rain_s,wet_total_s,temp_c,rh_pct,dewpt_c,tips,tips_total,rain_mm,since_tip_s,degree_days,air_sensor
 ```
 
 Rows come every 10 seconds and every column is decided at that rate. `tips` is rain gauge tips since the previous row.
@@ -262,13 +314,13 @@ Rows come every 10 seconds and every column is decided at that rate. `tips` is r
 Dry leaf, GPS time available:
 
 ```
-2026-11-18,05:55:50,370,363.6,DRY,363.6,0.0,0.0,0.01,0,0,0,0,0,10.6,66.2,4.6,0,0,0.0,0,0.00
+2026-11-18,05:55:50,370,363.6,DRY,363.6,0.0,0.0,0.01,0,0,0,0,0,10.6,66.2,4.6,0,0,0.0,0,0.00,SHT31
 ```
 
 The first gauge tip of the rain in `WET0011.CSV` (leaf and gauge both signal rain):
 
 ```
-2026-11-18,06:55:49,3850,453.4,RAIN,364.3,89.1,76.9,1.47,3,750,0,0,750,10.0,61.2,2.8,1,1,0.1,1,0.45
+2026-11-18,06:55:49,3850,453.4,RAIN,364.3,89.1,76.9,1.47,3,750,0,0,750,10.0,61.2,2.8,1,1,0.1,1,0.45,BME680
 ```
 
 ### Columns
@@ -289,14 +341,15 @@ The first gauge tip of the rain in `WET0011.CSV` (leaf and gauge both signal rai
 | 12 | `since_wet_s` | s | Time since the last wet period ended. 0 while wet or if the leaf has never been wet since boot. |
 | 13 | `since_rain_s` | s | Time since the last rain signal. 0 means none has been seen since boot. |
 | 14 | `wet_total_s` | s | Total wet time since boot, including the current wet period. |
-| 15 | `temp_c` | degC | Air temperature from the BME680 (inside the enclosure). `nan` if the sensor is missing. |
-| 16 | `rh_pct` | %RH | Relative humidity from the BME680. `nan` if the sensor is missing. |
+| 15 | `temp_c` | degC | Air temperature from the sensor named in `air_sensor` (the SHT31 when it is working, otherwise the BME680 inside the enclosure). `nan` if neither answers. |
+| 16 | `rh_pct` | %RH | Relative humidity from the same sensor. `nan` if neither answers. |
 | 17 | `dewpt_c` | degC | Dew point (Magnus formula) from the two values above. `nan` if the sensor is missing. |
 | 18 | `tips` | count | Rain gauge tips since the previous row (normally 10 s earlier). |
 | 19 | `tips_total` | count | Tips since power-on. |
 | 20 | `rain_mm` | mm | `tips_total` x 0.1 mm. Rainfall since power-on. |
 | 21 | `since_tip_s` | s | Seconds since the last counted tip. 0 if there has been none since boot (check `tips_total`). |
 | 22 | `degree_days` | degC-days | Cumulative degree-days above `DEGREE_DAY_BASE_C` (0 degC) since power-on: 1 means 1 degC above the base for 24 hours. Added up every sample from `temp_c`; samples with no valid temperature add nothing. Subtract the value at the start and end of a day to get that day's total. |
+| 23 | `air_sensor` | text | Which sensor `temp_c` and `rh_pct` (and `dewpt_c`) in this row came from: `SHT31`, `BME680` (fallback) or `none`. Logs written before this column existed always used the BME680; the viewer assumes that. |
 
 ### Reading the columns together
 
@@ -332,7 +385,7 @@ python viewer/rain_monitor_viewer.py RAIN0003.CSV        # open a log directly
 python viewer/rain_monitor_viewer.py RAIN0003.CSV --png plots/   # no window: save every plot as a PNG
 ```
 
-tkinter comes with most Python installs (on Debian/Ubuntu: `sudo apt install python3-tk`). It reads `RAINnnnn.CSV` and also the older `WETnnnn.CSV` logs from every firmware version that has a leaf reading, and fills in anything an older log lacks (for example it replays the rain test on logs from before `rain_sig` existed). Times in the logs are UTC. The "Show times as UTC +" box shifts every plot and table to your local time.
+tkinter comes with most Python installs (on Debian/Ubuntu: `sudo apt install python3-tk`). It reads `RAINnnnn.CSV` and also the older `WETnnnn.CSV` logs from every firmware version that has a leaf reading, and fills in anything an older log lacks (for example it replays the rain test on logs from before `rain_sig` existed). Times in the logs are UTC. The "Show times as UTC +" box shifts every plot and table to your local time. The air readings are drawn in orange when they came from the SHT31 and brown when the logger had fallen back to the BME680 in the box (from the `air_sensor` column; older logs are all brown), and the Overview says what share of the log each sensor supplied.
 
 | Tab | What it shows |
 |---|---|
@@ -357,7 +410,7 @@ Every plot has the matplotlib toolbar (zoom, pan, save as PNG). The "Tune the de
 
 ## Limitations
 
-- **Degree-days are only as good as `temp_c`.** Today that is the BME680 inside a sealed box, which reads warmer than the air in sun and lags the weather, so degree-days will run high. Re-check them once a shielded SHT31 is fitted. The total restarts at zero on every reset, so deploy on stable power or add the previous total back when analysing.
+- **Degree-days are only as good as `temp_c`.** With the SHT31 they follow the open air. Any stretch on the BME680 fallback (see `air_sensor`) reads warmer than the air in sun and lags the weather, so those degree-days run high. Switching sensors mid-log also makes the temperature jump. The total restarts at zero on every reset, so deploy on stable power or add the previous total back when analysing.
 - **Rain gauge counts are since boot.** A reset sets `tips_total` and `rain_mm` back to zero. A bucket that has not yet tipped holds some water, so the log lags the actual rain by up to 0.1 mm and by the time the next tip takes.
 - **No real-time clock.** Durations and `uptime_s` restart at every reset, and so do the baseline and totals. Real dates come from the GPS, and startup waits for it.
 - **GPS sleeps to save power.** After the first fix the GPS is put into its backup (off) mode, which saves roughly 25-40 mA, and timestamps come from the internal clock (about a second of drift per day). Every `GPS_RESYNC_MINUTES` it wakes and corrects the clock, usually within a minute or two, then sleeps again. If a wake-up gets no fix the clock keeps running and the GPS tries again after `GPS_RETRY_MINUTES`. This is checked in a desktop test build only; if your module takes much longer than a minute to wake, raise `GPS_SYNC_TIMEOUT_S`.
@@ -376,7 +429,9 @@ Every plot has the matplotlib toolbar (zoom, pan, save as PNG). The "Tune the de
 | Symptom | Check |
 |---|---|
 | OLED shows `# ADS1115 not found` (and Serial repeats it when `DEBUG` is 1) | ADC wiring, power on 3V3_S, I2C address `0x48`. The sketch stops until the ADC is found. |
-| `# RAK1906 not found` | Module seated in its slot. Logging continues with `nan` air values. |
+| `# SHT31 not found, using the BME680` | The SHT31-D is optional. If you fitted one, check the Qwiic wiring (SDA/SCL not swapped, 3.3 V and GND), the address (`0x44`, or `0x45` with ADR high) and cable length. It is retried every minute. |
+| `# RAK1906 not found` | Module seated in its slot. If the SHT31 is also missing, logging continues with `nan` air values. |
+| OLED row 0 ends in `BME` when you expected `SHT` | The SHT31 is not answering; see the diary for when it last switched. |
 | `# GPS not found` | Module and I2C wiring. The logger stops with this message, because every row needs a timestamp. |
 | `# No SD card; logging starts when one is inserted` / `!SD` on OLED | No card detected on the RAK15002 card-detect switch (WB_IO6, low when inserted). Insert one; logging starts about a second later in a new file. |
 | `# NimBLE is limited to fewer connections` (RAK3312) | Raise `CONFIG_BT_NIMBLE_MAX_CONNECTIONS` to 4 in NimBLE-Arduino's `nimconfig.h`. |
@@ -393,11 +448,11 @@ Every plot has the matplotlib toolbar (zoom, pan, save as PNG). The "Tune the de
 
 ## Roadmap
 
-- Shielded SHT31 at canopy height, then a humidity/dew-point check for DEW vs fog
+- A humidity/dew-point check for DEW vs fog, now that the shielded SHT31 is supported
 - Real-time clock fallback so durations survive resets
 - Test and document the OLED and SD paths
 - Compare `rain_sig` against a nearby weather station to confirm or retune `RAIN_RISE_MV`
-- Add a temperature correction to the baseline once the shielded SHT31 is fitted
+- Add a temperature correction to the baseline using the SHT31 readings
 
 ## References
 

@@ -11,11 +11,12 @@
   (Formerly the "leaf wetness logger", versions 1-10. Old versions are in archive/.)
 
   Hardware : RAK4631 core (nRF52840) or RAK3312 core (ESP32-S3), PHYTOS31 leaf wetness sensor read through an
-             Adafruit ADS1115 16-bit ADC, RAK1906 (BME680), RAK1921 OLED,
-             RAK15002 microSD, u-blox GNSS module (I2C),
+             Adafruit ADS1115 16-bit ADC (product 1085), Adafruit SHT31-D air
+             sensor (optional, see below), RAK1906 (BME680), RAK1921 OLED,
+             RAK13009 Qwiic connector, RAK15002 microSD, u-blox GNSS module (I2C),
              Texas Electronics TR-525M tipping bucket rain gauge
-  Libraries: Adafruit ADS1X15, U8g2, Adafruit BME680 (+ Adafruit Unified Sensor),
-             SparkFun u-blox GNSS; SD.h is built in.
+  Libraries: Adafruit ADS1X15, U8g2, Adafruit SHT31, Adafruit BME680
+             (+ Adafruit Unified Sensor), SparkFun u-blox GNSS; SD.h is built in.
              RAK4631: bluefruit.h is built in.
              RAK3312: NimBLE-Arduino 2.x (Library Manager), board "RAKwireless RAK3112".
              The sketch picks the right code for the board it is compiled for;
@@ -24,6 +25,11 @@
   Wiring:
     PHYTOS31  supply -> 3V3_S,  ground -> GND,  signal -> ADS1115 A0
     ADS1115   VDD -> 3V3_S,  GND -> GND,  SDA/SCL -> the WisBlock I2C bus (address 0x48)
+              The ADS1115 board connects to the base board through a RAK13009 Qwiic
+              connector (Qwiic cable: black GND, red 3.3 V, blue SDA, yellow SCL).
+    SHT31-D   Qwiic cable wires soldered to the SHT31-D board (GND, 3.3 V -> VIN,
+              SDA, SCL) and joined to the same four ADS1115 pins, so both share the
+              I2C bus (SHT31 address 0x44 with ADR left unconnected)
     TR-525M   one reed switch lead -> WB_IO3,  the other -> GND  (polarity does not matter)
     RAK15002  card-detect switch on WB_IO6 (low when a card is inserted); no extra wiring
 
@@ -75,6 +81,17 @@
                            raining is still 1, because RAIN stays active for
                            RAIN_HOLD_MS after the last signal.
 
+  Air sensor: the shielded SHT31-D is used for temperature and humidity whenever
+  it is present and answering. If it is missing, or stops answering, the BME680
+  (which sits inside the sealed box, so reads warmer and less representative air)
+  is used instead, and the sketch checks again for the SHT31 every minute. The
+  sensor used is shown on the OLED (SHT or BME) and in the air_sensor CSV column.
+
+  Diary: besides the CSV file, a plain-language text file RAINLOG.TXT is added to
+  on the SD card: a block at every start-up (time, why it restarted, GPS location,
+  which sensors work, which CSV file is being written), a note about once an hour,
+  and a line whenever something notable happens. It is never erased.
+
   Degree-days: the air temperature above DEGREE_DAY_BASE_C (0 degC) is added up
   continuously and logged as degree_days (cumulative since power-on). It is not
   saved across resets.
@@ -92,6 +109,8 @@
 #include <Adafruit_ADS1X15.h>
 #include <U8g2lib.h>
 #include <Adafruit_BME680.h>
+#include <Adafruit_SHT31.h>
+#include <stdarg.h>
 #include <SparkFun_u-blox_GNSS_Arduino_Library.h>
 
 
@@ -159,9 +178,15 @@ const uint32_t CPU_MHZ = 80;       // lower than the 240 default: saves power, B
 // ---- Pins, addresses and names ----
 const int SENSOR_POWER_PIN = WB_IO2;      // enables the 3V3_S power rail
 const uint8_t BME680_I2C_ADDRESS = 0x76;  // RAK1906
+const uint8_t SHT31_I2C_ADDRESS = 0x44;   // Adafruit SHT31-D (0x45 if its ADR pin is tied high)
+const uint8_t OLED_I2C_ADDRESS = 0x3C;    // RAK1921, only used to check that it is there
+const uint32_t SHT_RETRY_MS = 60000;      // how often to look again for a missing SHT31
 // Each boot (or card insertion) starts a new log file: RAIN0001.CSV, RAIN0002.CSV, ... (8.3 names work on any SD library).
 const char* LOG_FILE_PATTERN = "/RAIN%04d.CSV";  // the ESP32 needs the leading /
 const int MAX_LOG_FILES = 9999;
+const char* NOTES_FILE = "/RAINLOG.TXT";   // the diary: one file for all boots
+const uint32_t NOTES_STATUS_MINUTES = 60;  // how often a status note is added to the diary
+const char* FIRMWARE_NAME = "Rain Monitor";
 const int MAX_PERIPHERALS = 4;               // BLE devices the logger will stay connected to
 const int RAIN_GAUGE_PIN = WB_IO3;           // TR-525M reed switch to GND
 const int SD_DETECT_PIN = WB_IO6;            // RAK15002 card-detect switch: LOW = card inserted
@@ -234,11 +259,25 @@ struct LeafWetness {
   int historyNext = 0;                 // slot that holds the oldest reading
 };
 
+enum AirSource { AIR_NONE,
+                 AIR_BME680,
+                 AIR_SHT31 };
+
 struct AirReading {
   bool valid;
+  AirSource source;  // which sensor the numbers came from
   float temperatureC;
   float humidityPercent;
   float dewPointC;
+};
+
+struct GpsPosition {
+  bool valid;
+  int32_t latitudeE7;  // degrees x 10,000,000
+  int32_t longitudeE7;
+  int32_t altitudeMm;   // above mean sea level
+  uint32_t accuracyMm;  // horizontal accuracy estimate
+  uint8_t satellites;
 };
 
 struct UtcTime {
@@ -282,7 +321,8 @@ struct Durations {
 
 Adafruit_ADS1115 adc;                                              // ADS1115
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R2, U8X8_PIN_NONE);  // RAK1921, rotated 180 degrees
-Adafruit_BME680 airSensor(&Wire);                                  // RAK1906
+Adafruit_BME680 airSensor(&Wire);                                  // RAK1906 (BME680)
+Adafruit_SHT31 shtSensor(&Wire);                                   // SHT31-D
 SFE_UBLOX_GNSS gnss;                                               // GPS
 
 LeafWetness wetness;
@@ -293,7 +333,25 @@ DegreeDays degreeDays;    // zero-initialized: nothing accumulated yet
 volatile uint32_t tipCount = 0;
 volatile uint32_t lastTipTimeMs = 0;
 uint32_t tipsAtLastSample = 0;
-bool airSensorReady = false;
+bool bmeReady = false;      // the BME680 answered at start-up
+bool shtReady = false;      // the SHT31 is present and answering
+uint32_t shtLastTryMs = 0;  // when we last looked for it
+AirReading lastAir = { false, AIR_NONE, NAN, NAN, NAN };
+AirSource lastLoggedAirSource = AIR_NONE;  // for noticing a change of sensor
+bool oledPresent = false;
+bool sdPresentAtStart = false;
+bool bluetoothStarted = false;
+GpsPosition gpsPosition = { false, 0, 0, 0, 0, 0 };
+bool diaryStartupDone = false;  // the start-up block has been written
+uint32_t sdRemovedEpoch = 0;    // when the card was taken out (0 = not known)
+WetState lastLoggedState = STATE_DRY;
+int lastLoggedPeripherals = 0;
+uint32_t lastDiaryStatusMs = 0;
+
+// Defined in the diary section further down.
+void diaryEvent(const char* format, ...);
+void diaryCardReady();
+void describePosition(char* out, size_t outSize);
 bool gnssReady = false;
 bool clockIsSet = false;  // true once the GPS has set the internal clock
 uint32_t clockEpoch = 0;  // seconds since 1970 (UTC) at clockSetMs
@@ -355,6 +413,11 @@ const char* stateName(WetState state) {
   }
 }
 
+const char* airSourceName(AirSource source) {
+  return source == AIR_SHT31 ? "SHT31" : source == AIR_BME680 ? "BME680"
+                                                              : "none";
+}
+
 bool isWet(const LeafWetness& w) {
   return w.wet;
 }
@@ -384,14 +447,45 @@ float readLeafMv() {
   return sum / ADC_AVERAGING_SAMPLES * 1000.0f;
 }
 
-AirReading readAir() {
-  AirReading air = { false, NAN, NAN, NAN };
-  if (!airSensorReady || !airSensor.performReading()) return air;
+// Values a working sensor could plausibly give. Anything else is treated as a fault.
+bool airValuesAreSane(float temperatureC, float humidityPercent) {
+  bool isNumber = temperatureC == temperatureC && humidityPercent == humidityPercent;  // false for NaN
+  return isNumber && temperatureC >= -40 && temperatureC <= 85 && humidityPercent >= 0 && humidityPercent <= 100.5;
+}
 
-  air.valid = true;
-  air.temperatureC = airSensor.temperature;
-  air.humidityPercent = airSensor.humidity;
-  air.dewPointC = dewPointC(air.temperatureC, air.humidityPercent);
+// Reads the SHT31 if it is there and working, otherwise the BME680.
+AirReading readAir(uint32_t nowMs) {
+  AirReading air = { false, AIR_NONE, NAN, NAN, NAN };
+
+  // A missing SHT31 is looked for again from time to time, so one that was
+  // plugged in later, or that recovered, is picked up without a restart.
+  if (!shtReady && nowMs - shtLastTryMs >= SHT_RETRY_MS) {
+    shtLastTryMs = nowMs;
+    shtReady = shtSensor.begin(SHT31_I2C_ADDRESS);
+  }
+
+  if (shtReady) {
+    float t = shtSensor.readTemperature();
+    float rh = shtSensor.readHumidity();
+    if (airValuesAreSane(t, rh)) {
+      air.valid = true;
+      air.source = AIR_SHT31;
+      air.temperatureC = t;
+      air.humidityPercent = rh;
+    } else {
+      shtReady = false;  // stopped answering: use the BME680 for now
+      shtLastTryMs = nowMs;
+    }
+  }
+
+  if (!air.valid && bmeReady && airSensor.performReading() && airValuesAreSane(airSensor.temperature, airSensor.humidity)) {
+    air.valid = true;
+    air.source = AIR_BME680;
+    air.temperatureC = airSensor.temperature;
+    air.humidityPercent = airSensor.humidity;
+  }
+
+  if (air.valid) air.dewPointC = dewPointC(air.temperatureC, air.humidityPercent);
   return air;
 }
 
@@ -452,11 +546,8 @@ uint32_t clockNowEpoch() {
   return clockEpoch + (millis() - clockSetMs) / 1000;
 }
 
-UtcTime readUtcTime() {
+UtcTime utcFromEpoch(uint32_t epoch) {
   UtcTime t = { false, 0, 0, 0, 0, 0, 0 };
-  if (!clockIsSet) return t;
-
-  uint32_t epoch = clockNowEpoch();
   uint32_t secondOfDay = epoch % 86400;
   dateFromDays(epoch / 86400, t.year, t.month, t.day);
   t.valid = true;
@@ -464,6 +555,11 @@ UtcTime readUtcTime() {
   t.minute = (secondOfDay % 3600) / 60;
   t.second = secondOfDay % 60;
   return t;
+}
+
+UtcTime readUtcTime() {
+  if (!clockIsSet) return { false, 0, 0, 0, 0, 0, 0 };
+  return utcFromEpoch(clockNowEpoch());
 }
 
 
@@ -718,6 +814,7 @@ void broadcastToPeripherals(const char* message) {
 }
 
 void startBluetooth() {
+  bluetoothStarted = true;
   NimBLEDevice::init("");     // a central: we do not advertise
   NimBLEDevice::setPower(8);  // dBm
 
@@ -785,6 +882,7 @@ void startBluetooth() {
     DEBUG_PRINTLN("# Bluetooth failed to start");
     return;
   }
+  bluetoothStarted = true;
   Bluefruit.setTxPower(8);
 
   for (int i = 0; i < MAX_PERIPHERALS; i++) peripheralUart[i].begin();
@@ -809,11 +907,12 @@ void startBluetooth() {
 // rise10m_mv = change over the last 10 minutes. activity_mv =
 // zig-zag over the last minute (see windowActivity). rain_sig: 0 none, 1 leaf,
 // 2 gauge tip, 3 both. tips = gauge tips since the previous row; tips_total and
-// rain_mm count from power-on.
+// rain_mm count from power-on. air_sensor says where temp_c and rh_pct came
+// from: SHT31, BME680 (fallback) or none.
 const char* CSV_HEADER =
   "date,time,uptime_s,mv,state,baseline_mv,above_base_mv,rise10m_mv,activity_mv,rain_sig,"
   "wet_dur_s,since_wet_s,since_rain_s,wet_total_s,temp_c,rh_pct,dewpt_c,"
-  "tips,tips_total,rain_mm,since_tip_s,degree_days";
+  "tips,tips_total,rain_mm,since_tip_s,degree_days,air_sensor";
 
 void formatCsvRow(char* out, size_t outSize, uint32_t nowMs, const UtcTime& utc,
                   float leafMv, const LeafWetness& w, const AirReading& air,
@@ -823,7 +922,7 @@ void formatCsvRow(char* out, size_t outSize, uint32_t nowMs, const UtcTime& utc,
   unsigned long sinceTip = gauge.everTipped ? secondsBetween(nowMs, gauge.lastTipMs) : 0;
 
   snprintf(out, outSize,
-           "%s,%lu,%.1f,%s,%.1f,%.1f,%.1f,%.2f,%u,%lu,%lu,%lu,%lu,%.1f,%.1f,%.1f,%lu,%lu,%.1f,%lu,%.2f",
+           "%s,%lu,%.1f,%s,%.1f,%.1f,%.1f,%.2f,%u,%lu,%lu,%lu,%lu,%.1f,%.1f,%.1f,%lu,%lu,%.1f,%lu,%.2f,%s",
            timestamp, (unsigned long)(nowMs / 1000),
            leafMv, stateName(w.state), w.baselineMv, leafMv - w.baselineMv, w.riseMv, w.activityMv,
            (unsigned)w.rainSignal,
@@ -831,7 +930,7 @@ void formatCsvRow(char* out, size_t outSize, uint32_t nowMs, const UtcTime& utc,
            (unsigned long)d.sinceRain, (unsigned long)d.totalWet,
            air.temperatureC, air.humidityPercent, air.dewPointC,
            (unsigned long)gauge.tipsNow, (unsigned long)gauge.tipsTotal,
-           rainfallMm(gauge), sinceTip, degreeDaysTotal);
+           rainfallMm(gauge), sinceTip, degreeDaysTotal, airSourceName(air.source));
 }
 
 // "raining,rain_24h_mm,seconds_since_last_rain", e.g. "0,2.5,7200".
@@ -865,6 +964,237 @@ void logLine(const char* line) {
 
 
 // =============================================================================
+//  Diary file (RAINLOG.TXT): plain-language notes for people, not for programs
+// =============================================================================
+
+void formatReadableTime(const UtcTime& t, char* out, size_t outSize) {
+  if (!t.valid) {
+    snprintf(out, outSize, "time not known");
+    return;
+  }
+  snprintf(out, outSize, "%04d-%02d-%02d %02d:%02d:%02d UTC",
+           t.year, t.month, t.day, t.hour, t.minute, t.second);
+}
+
+// Adds one line to the diary (and echoes it on Serial in debug builds).
+// Does nothing to the file while there is no card.
+void diaryLine(const char* format, ...) {
+  char line[300];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(line, sizeof line, format, args);
+  va_end(args);
+
+  DEBUG_PRINT("# diary: ");
+  DEBUG_PRINTLN(line);
+  if (!sdCardReady) return;
+
+  File file = SD.open(NOTES_FILE, LOG_OPEN_MODE);
+  if (!file) return;
+  file.println(line);
+  file.close();
+}
+
+// A diary line that starts with the time: "[2026-12-01 08:12:44 UTC] ..."
+void diaryEvent(const char* format, ...) {
+  char message[240];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(message, sizeof message, format, args);
+  va_end(args);
+
+  char when[32];
+  formatReadableTime(readUtcTime(), when, sizeof when);
+  diaryLine("[%s] %s", when, message);
+}
+
+// e.g. "38.40123 N, 122.81234 W, 85 m above sea level, accurate to about 3 m"
+void describePosition(char* out, size_t outSize) {
+  if (!gpsPosition.valid) {
+    snprintf(out, outSize, "not available (the GPS has not reported a position)");
+    return;
+  }
+  double lat = gpsPosition.latitudeE7 / 1e7;
+  double lon = gpsPosition.longitudeE7 / 1e7;
+  snprintf(out, outSize, "%.5f %c, %.5f %c, %ld m above sea level, accurate to about %lu m",
+           fabs(lat), lat >= 0 ? 'N' : 'S', fabs(lon), lon >= 0 ? 'E' : 'W',
+           (long)(gpsPosition.altitudeMm / 1000), (unsigned long)((gpsPosition.accuracyMm + 500) / 1000));
+}
+
+bool i2cDevicePresent(uint8_t address) {
+  Wire.beginTransmission(address);
+  return Wire.endTransmission() == 0;
+}
+
+// Best guess at why the processor started (not every board can tell).
+const char* restartReason() {
+#if defined(BOARD_RAK3312)
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power was switched on or reconnected";
+    case ESP_RST_BROWNOUT: return "the power dipped too low (weak battery or supply?)";
+    case ESP_RST_SW: return "the software restarted itself";
+    case ESP_RST_PANIC: return "the software crashed";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT: return "the watchdog timer reset it (the software hung)";
+    case ESP_RST_EXT: return "the reset button was pressed";
+    default: return "unknown";
+  }
+#else
+  uint32_t reasons = NRF_POWER->RESETREAS;
+  NRF_POWER->RESETREAS = reasons;  // clear it for next time
+  if (reasons == 0) return "power was switched on or reconnected";
+  if (reasons & POWER_RESETREAS_DOG_Msk) return "the watchdog timer reset it (the software hung)";
+  if (reasons & POWER_RESETREAS_LOCKUP_Msk) return "the software crashed";
+  if (reasons & POWER_RESETREAS_SREQ_Msk) return "the software restarted itself";
+  if (reasons & POWER_RESETREAS_RESETPIN_Msk) return "the reset button was pressed";
+  return "unknown";
+#endif
+}
+
+const char* stateMeaning(WetState state) {
+  switch (state) {
+    case STATE_RAIN: return "rain is falling, or fell very recently";
+    case STATE_WET: return "the leaf is still wet; it rained earlier, but not recently";
+    case STATE_DEW: return "the leaf is wet but no rain was detected (dew or fog)";
+    default: return "the leaf is dry";
+  }
+}
+
+void describeAirSensor(const AirReading& air, char* out, size_t outSize) {
+  if (!air.valid) {
+    snprintf(out, outSize, "none: no air sensor is answering");
+  } else if (air.source == AIR_SHT31) {
+    snprintf(out, outSize, "SHT31 (the shielded sensor): %.1f C, %.0f %% humidity", air.temperatureC, air.humidityPercent);
+  } else {
+    snprintf(out, outSize, "BME680 (inside the box, so less accurate): %.1f C, %.0f %% humidity", air.temperatureC, air.humidityPercent);
+  }
+}
+
+// Written once, the first time a card is ready after the monitor starts.
+void writeStartupBlock() {
+  char text[200];
+  uint32_t bootEpoch = clockNowEpoch() - millis() / 1000;
+
+  if (!SD.exists(NOTES_FILE)) {
+    diaryLine("RAIN MONITOR DIARY");
+    diaryLine("This is a plain-text diary kept by the Rain Monitor. An entry is added every");
+    diaryLine("time the monitor starts, a short note about once an hour, and a line whenever");
+    diaryLine("something notable happens (rain starts or stops, a sensor stops answering, the");
+    diaryLine("memory card is taken out). It is never erased.");
+    diaryLine("All times are UTC (\"Greenwich time\"), not local time.");
+    diaryLine("The measurements themselves, one row every %lu seconds, are in the numbered",
+              (unsigned long)(SAMPLE_INTERVAL_MS / 1000));
+    diaryLine("RAINnnnn.CSV files. Each start-up entry below says which CSV file it is writing.");
+    diaryLine("The CSV files open in Excel or in the Rain Monitor Viewer program.");
+  }
+
+  formatReadableTime(utcFromEpoch(bootEpoch), text, sizeof text);
+  diaryLine("");
+  diaryLine("==================================================================");
+  diaryLine("RAIN MONITOR STARTED");
+  diaryLine("  Started              : %s", text);
+  diaryLine("  Why it started       : %s", restartReason());
+  diaryLine("  Program              : %s for the %s, built %s %s", FIRMWARE_NAME,
+#if defined(BOARD_RAK3312)
+            "RAK3312",
+#else
+            "RAK4631",
+#endif
+            __DATE__, __TIME__);
+  diaryLine("  Measurements go to   : %s  (one row every %lu seconds)", logFileName + 1,
+            (unsigned long)(SAMPLE_INTERVAL_MS / 1000));
+  if (!sdPresentAtStart) {
+    diaryLine("  NOTE: no memory card was in at start-up. This entry was written when a card");
+    diaryLine("        was inserted, so the status below is as of that moment.");
+  }
+
+  describePosition(text, sizeof text);
+  diaryLine("  Location (GPS)       : %s", text);
+  if (gpsPosition.valid) {
+    diaryLine("                         %u satellites. Map: https://maps.google.com/?q=%.5f,%.5f",
+              (unsigned)gpsPosition.satellites, gpsPosition.latitudeE7 / 1e7, gpsPosition.longitudeE7 / 1e7);
+  }
+
+  diaryLine("  Sensors:");
+  diaryLine("    Leaf wetness       : working (reading %.0f mV)", readLeafMv());
+  describeAirSensor(lastAir, text, sizeof text);
+  diaryLine("    Air sensor in use  : %s", text);
+  diaryLine("    SHT31 (shielded)   : %s", shtReady ? "working" : bmeReady ? "not found; the BME680 is covering for it"
+                                                                           : "not found");
+  diaryLine("    BME680 (in box)    : %s", bmeReady ? "working" : "not found");
+  diaryLine("    Rain gauge         : %lu tips counted so far", (unsigned long)tipCount);
+  diaryLine("    GPS                : working");
+  diaryLine("    Display            : %s", oledPresent ? "detected" : "NOT detected");
+  diaryLine("    Memory card        : working");
+  diaryLine("    Bluetooth          : %s", bluetoothStarted ? "scanning for receivers" : "FAILED to start");
+  diaryLine("  Settings:");
+  diaryLine("    Rain counts as \"active\" for %lu minutes after the last rain signal.",
+            (unsigned long)(RAIN_HOLD_MS / 60000));
+  diaryLine("==================================================================");
+}
+
+// Called whenever a log file has been started on a card.
+void diaryCardReady() {
+  if (!diaryStartupDone) {
+    diaryStartupDone = true;
+    writeStartupBlock();
+    return;
+  }
+  if (sdRemovedEpoch != 0) {
+    char removedAt[32];
+    formatReadableTime(utcFromEpoch(sdRemovedEpoch), removedAt, sizeof removedAt);
+    diaryEvent("Memory card put back (it was taken out at %s). Measurements now go to %s. "
+               "Rows taken while it was out were not saved.",
+               removedAt, logFileName + 1);
+    sdRemovedEpoch = 0;
+  } else {
+    diaryEvent("Memory card started again. Measurements now go to %s.", logFileName + 1);
+  }
+}
+
+// Called after every sample: notes anything that changed, plus an hourly summary.
+void updateDiary(float leafMv, const AirReading& air, uint32_t nowMs) {
+  if (air.source != lastLoggedAirSource) {
+    char text[120];
+    describeAirSensor(air, text, sizeof text);
+    diaryEvent("Air sensor changed. Now using: %s.", text);
+    lastLoggedAirSource = air.source;
+  }
+
+  if (wetness.state != lastLoggedState) {
+    diaryEvent("Leaf state changed from %s to %s: %s.",
+               stateName(lastLoggedState), stateName(wetness.state), stateMeaning(wetness.state));
+    lastLoggedState = wetness.state;
+  }
+
+  int peripherals = connectedPeripheralCount();
+  if (peripherals != lastLoggedPeripherals) {
+    diaryEvent("Bluetooth receivers connected: %d (was %d).", peripherals, lastLoggedPeripherals);
+    lastLoggedPeripherals = peripherals;
+  }
+
+  if (nowMs - lastDiaryStatusMs >= NOTES_STATUS_MINUTES * 60UL * 1000UL) {
+    lastDiaryStatusMs = nowMs;
+    char since[16], running[16], airText[120], lastRain[40];
+    formatDuration(nowMs / 1000, running, sizeof running);
+    if (wetness.everRained) {
+      formatDuration(secondsSinceLastRain(wetness, nowMs), since, sizeof since);
+      snprintf(lastRain, sizeof lastRain, "%s ago", since);
+    } else {
+      snprintf(lastRain, sizeof lastRain, "none seen since start-up");
+    }
+    if (air.valid) snprintf(airText, sizeof airText, "air %.1f C, %.0f %% (%s)", air.temperatureC, air.humidityPercent, airSourceName(air.source));
+    else snprintf(airText, sizeof airText, "no air reading");
+    diaryEvent("Hourly check: leaf %s (%.0f mV); %s; rain in last 24 h %.1f mm; last rain: %s; "
+               "receivers connected %d; running for %s.",
+               stateName(wetness.state), leafMv, airText, rainLast24hMm(rainHistory), lastRain,
+               peripherals, running);
+  }
+}
+
+
+// =============================================================================
 //  Display (6 text rows, 10 px apart)
 // =============================================================================
 
@@ -882,13 +1212,16 @@ void drawDisplay(float leafMv, const AirReading& air, const UtcTime& utc,
 
   oled.clearBuffer();
 
-  // Row 0: wet/dry state, warnings for missing SD card or GPS time, and
-  // P<n> = number of connected Bluetooth peripherals
-  snprintf(text, sizeof text, "%s%s%s P%d",
+  // Row 0: wet/dry state, warnings for missing SD card or GPS time,
+  // P<n> = number of connected Bluetooth peripherals, and which air sensor is
+  // in use: SHT = SHT31 (shielded), BME = BME680 (in the box, fallback), or "--"
+  snprintf(text, sizeof text, "%s%s%s P%d %s",
            stateName(w.state),
            sdCardReady ? "" : " !SD",
            utc.valid ? "" : " !GPS",
-           connectedPeripheralCount());
+           connectedPeripheralCount(),
+           air.source == AIR_SHT31 ? "SHT" : air.source == AIR_BME680 ? "BME"
+                                                                      : "--");
   drawRow(0, text);
 
   // Row 1: leaf reading and dry baseline
@@ -972,8 +1305,11 @@ void startDisplay() {
 }
 
 void startAirSensor() {
-  airSensorReady = airSensor.begin(BME680_I2C_ADDRESS);
-  if (!airSensorReady) {
+  shtReady = shtSensor.begin(SHT31_I2C_ADDRESS);  // optional: the BME680 covers for it
+  DEBUG_PRINTLN(shtReady ? "# SHT31 found" : "# SHT31 not found, using the BME680");
+
+  bmeReady = airSensor.begin(BME680_I2C_ADDRESS);
+  if (!bmeReady) {
     DEBUG_PRINTLN("# RAK1906 not found");
     return;
   }
@@ -1012,6 +1348,18 @@ bool readGpsEpoch(uint32_t& epoch) {
   int32_t days = daysFromDate(gnss.getYear(), gnss.getMonth(), gnss.getDay());
   epoch = (uint32_t)days * 86400UL + gnss.getHour() * 3600UL + gnss.getMinute() * 60UL + gnss.getSecond();
   return true;
+}
+
+// Remembers where the GPS says we are (for the diary file). The position is only
+// refreshed when the GPS is awake, which is at start-up and at each clock re-sync.
+void rememberGpsPosition() {
+  if (gnss.getFixType() < 2) return;  // no usable position yet
+  gpsPosition.latitudeE7 = gnss.getLatitude();
+  gpsPosition.longitudeE7 = gnss.getLongitude();
+  gpsPosition.altitudeMm = gnss.getAltitudeMSL();
+  gpsPosition.accuracyMm = gnss.getHorizontalAccEst();
+  gpsPosition.satellites = gnss.getSIV();
+  gpsPosition.valid = true;
 }
 
 void setClock(uint32_t epoch) {
@@ -1058,6 +1406,8 @@ void maintainGpsClock() {
       DEBUG_PRINT((long)gpsEpoch - (long)ourEpoch);
       DEBUG_PRINTLN(" s");
       setClock(gpsEpoch);
+      rememberGpsPosition();
+      diaryEvent("GPS re-synchronized the clock (it had drifted by %ld s).", (long)gpsEpoch - (long)ourEpoch);
       sleepGps(GPS_RESYNC_MINUTES);
       return;
     }
@@ -1065,6 +1415,8 @@ void maintainGpsClock() {
 
   if (nowMs - gnssAwakeSinceMs > GPS_SYNC_TIMEOUT_S * 1000UL) {
     DEBUG_PRINTLN("# GPS found no time, will retry");
+    diaryEvent("GPS could not find the time within %lu seconds (poor sky view?). Trying again in %lu minutes.",
+               (unsigned long)GPS_SYNC_TIMEOUT_S, (unsigned long)GPS_RETRY_MINUTES);
     sleepGps(GPS_RETRY_MINUTES);
   }
 }
@@ -1089,7 +1441,13 @@ void waitForGpsFix() {
     DEBUG_PRINTLN("# Waiting for GPS fix");
     delay(1000);
   }
+  for (int i = 0; i < 15 && gnss.getFixType() < 2; i++) {  // the time arrives before the position
+    drawGpsWait(secondsBetween(millis(), startMs));
+    delay(1000);
+  }
+  readGpsEpoch(epoch);  // a fresh time, after any extra wait
   setClock(epoch);
+  rememberGpsPosition();
   sleepGps(GPS_RESYNC_MINUTES);
 }
 
@@ -1128,6 +1486,7 @@ void startSdCard() {
   appendToLogFile(CSV_HEADER);
   DEBUG_PRINT("# Logging to ");
   DEBUG_PRINTLN(logFileName);
+  diaryCardReady();
 }
 
 // Runs every loop. Follows the card-detect switch so a card can be inserted or
@@ -1146,6 +1505,7 @@ void maintainSdCard() {
     sdCardReady = false;  // a different card, or none
     endSdCard();
     sdLastTryMs = nowMs - SD_RETRY_MS;  // try straight away
+    if (!sdCardInserted) sdRemovedEpoch = clockIsSet ? clockNowEpoch() : 0;
     DEBUG_PRINTLN(sdCardInserted ? "# SD card inserted" : "# SD card removed");
   }
 
@@ -1153,6 +1513,30 @@ void maintainSdCard() {
     sdLastTryMs = nowMs;
     startSdCard();
   }
+}
+
+// Shown for a few seconds at the end of start-up so the end user can see what is working.
+void showBootSummary() {
+  char text[28];
+  oled.clearBuffer();
+  drawRow(0, FIRMWARE_NAME);
+
+  if (lastAir.source == AIR_SHT31) snprintf(text, sizeof text, "Air: SHT31 (in use)");
+  else if (lastAir.source == AIR_BME680) snprintf(text, sizeof text, "Air: BME680 (no SHT31)");
+  else snprintf(text, sizeof text, "Air: no sensor found");
+  drawRow(1, text);
+
+  if (sdCardReady) snprintf(text, sizeof text, "SD: %s", logFileName + 1);
+  else snprintf(text, sizeof text, "SD: no card");
+  drawRow(2, text);
+
+  if (gpsPosition.valid) snprintf(text, sizeof text, "GPS: %u satellites", (unsigned)gpsPosition.satellites);
+  else snprintf(text, sizeof text, "GPS: time only");
+  drawRow(3, text);
+
+  drawRow(4, bluetoothStarted ? "BLE: scanning" : "BLE: failed");
+  oled.sendBuffer();
+  delay(4000);
 }
 
 void setup() {
@@ -1166,17 +1550,26 @@ void setup() {
   startSensorPower();
   startRainGauge();
   Wire.begin();
+  oledPresent = i2cDevicePresent(OLED_I2C_ADDRESS);
   startDisplay();  // before the ADC so a fatal ADC error can be shown on screen
   startAdc();
   startAirSensor();
   startGnss();
   waitForGpsFix();
-  pinMode(SD_DETECT_PIN, INPUT_PULLUP);
-  sdDetectRaw = sdCardInserted = readSdDetectSwitch();
-  if (sdCardInserted) startSdCard();
-  else DEBUG_PRINTLN("# No SD card; logging starts when one is inserted");
   startBluetooth();
   initializeWetness(wetness, readLeafMv(), millis());
+
+  // Everything the diary reports is now known, so the card can be started.
+  lastAir = readAir(millis());
+  lastLoggedAirSource = lastAir.source;
+  lastLoggedState = wetness.state;
+  lastDiaryStatusMs = millis();
+  pinMode(SD_DETECT_PIN, INPUT_PULLUP);
+  sdDetectRaw = sdCardInserted = sdPresentAtStart = readSdDetectSwitch();
+  if (sdCardInserted) startSdCard();
+  else DEBUG_PRINTLN("# No SD card; logging starts when one is inserted");
+
+  showBootSummary();
 
   DEBUG_PRINTLN(CSV_HEADER);
 }
@@ -1195,7 +1588,8 @@ void loop() {
   lastSampleMs = nowMs;
 
   float leafMv = readLeafMv();
-  AirReading air = readAir();
+  AirReading air = readAir(nowMs);
+  lastAir = air;
   UtcTime utc = readUtcTime();
   RainGauge gauge = readRainGauge();
 
@@ -1204,6 +1598,7 @@ void loop() {
   addSample(wetness, leafMv, gauge.tipsNow, nowMs);
   updateRainHistory(rainHistory, gauge.tipsNow, nowMs);
   Durations durations = computeDurations(wetness, nowMs);
+  updateDiary(leafMv, air, nowMs);
 
   char row[240];
   formatCsvRow(row, sizeof row, nowMs, utc, leafMv, wetness, air, durations, gauge, degreeDays.total);
