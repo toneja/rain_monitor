@@ -1,6 +1,6 @@
 # Rain Monitor
 
-A WisBlock (RAK4631) rainfall logger and monitor for vineyard disease-risk work. It records when it rains, how much, and how long the leaf surface stays wet, using two sources that cover each other's gaps:
+A WisBlock (RAK4631 or RAK3312 core) rainfall logger and monitor for vineyard disease-risk work. It records when it rains, how much, and how long the leaf surface stays wet, using two sources that cover each other's gaps:
 
 - a **TR-525M tipping bucket rain gauge**, which measures rainfall in millimeters but only in 0.1 mm steps, so it cannot see drizzle;
 - a METER **PHYTOS31 leaf wetness sensor**, which responds to the lightest rain and tells you whether the leaf is wet, but gives no millimeters.
@@ -37,6 +37,7 @@ The rain and wetness logic (v8, extended in v10) is deliberately simple: a **lev
 | Wetness logic (v8) | Run live on the device: `WET0003.CSV` and `WET0011.CSV` (65 gauge tips, 6.5 mm) |
 | Activity rain signal and GPS wait (v10) | Replayed offline against three logs; GPS wait checked in a desktop test build only, not yet run live |
 | TR-525M rain gauge | Logged live in `WET0003.CSV` (one tip). Tip counting and debounce are also checked in a desktop test build |
+| RAK3312 (ESP32-S3) build | Not yet. The sketch compiles for both cores in a desktop test build with stand-in libraries; the NimBLE calls were written from the library's 2.x documentation and have not been compiled against the real libraries or run on hardware |
 | RAK1921 OLED | Not yet |
 | microSD logging | Not yet |
 
@@ -44,7 +45,7 @@ The rain and wetness logic (v8, extended in v10) is deliberately simple: a **lev
 
 | Part | Purpose | Notes |
 |---|---|---|
-| RAK4631 WisBlock Core + base board | MCU, BLE | nRF52840 |
+| RAK4631 **or** RAK3312 WisBlock Core + base board | MCU, BLE | nRF52840 (RAK4631) or ESP32-S3 (RAK3312). One sketch builds for both |
 | METER PHYTOS31 | Leaf wetness | Analog output, ratiometric to its supply |
 | Adafruit ADS1115 | 16-bit ADC | I2C address `0x48` |
 | RAK1906 | Temperature / humidity (BME680) | I2C address `0x76` |
@@ -52,6 +53,21 @@ The rain and wetness logic (v8, extended in v10) is deliberately simple: a **lev
 | RAK15002 | microSD | |
 | u-blox GNSS module | UTC time | I2C, e.g. RAK12500 |
 | Texas Electronics TR-525M | Tipping bucket rain gauge | Reed switch, 0.1 mm per tip, on `WB_IO3` |
+
+### The two cores
+
+The sketch chooses the right code from the board you compile for. The differences are marked `BOARD DIFFERENCES` in the source:
+
+| | RAK4631 | RAK3312 |
+|---|---|---|
+| Bluetooth stack | Bluefruit (`bluefruit.h`) | NimBLE-Arduino 2.x |
+| `WB_IO2`, `WB_IO3`, `WB_IO6` | board package | board package, or GPIO 14, 41, 39 from the datasheet if it does not define them |
+| SD card | `SD.begin()` | SPI pins named (CS 12, SCK 13, MISO 10, MOSI 11) and the card is unmounted when removed |
+| Log file path in the code | `/RAINnnnn.CSV` | same. The ESP32 needs the leading `/` (the file is still `RAINnnnn.CSV` on the card), and it opens the file with `FILE_APPEND` because its `FILE_WRITE` erases the file |
+| Connecting to a peripheral | handled inside the stack | done from the main loop; a connection attempt can hold up one sample by up to 5 s |
+| CPU speed | 64 MHz | set to 80 MHz (`CPU_MHZ`) to save power |
+
+**Power.** The ESP32-S3 draws considerably more than the nRF52840, mostly because continuous Bluetooth scanning keeps its radio busy. As a rough guess, expect the whole logger to draw about 70-90 mA at 3.3 V instead of about 35-40 mA (with the GPS asleep), which roughly doubles the daily energy use. Check this against your battery and panel, or scan less often by reducing the scan window in `startBluetooth()`.
 
 ### Wiring
 
@@ -74,14 +90,18 @@ The reed switch has no polarity. The sketch turns on the pin's internal pull-up,
 
 ## Software setup
 
-1. Install the **RAK nRF52 BSP** in the Arduino IDE and select **WisCore RAK4631 Board**.
+1. Pick the board package for your core:
+   - **RAK4631:** install the **RAK nRF52 BSP** and select **WisCore RAK4631 Board**.
+   - **RAK3312:** install Espressif's **esp32** board package (3.x) and select **RAKwireless RAK3112** (RAK's documentation lists the RAK3312 as supported under that board name). Set **USB CDC On Boot** to Enabled if you want Serial over USB.
 2. Install these libraries from the Library Manager:
    - Adafruit ADS1X15
    - U8g2
    - Adafruit BME680 Library (and Adafruit Unified Sensor)
    - SparkFun u-blox GNSS Arduino Library
+   - **RAK3312 only:** NimBLE-Arduino, version 2.x
 
-   `SD.h`, `Wire.h` and `bluefruit.h` come with the BSP.
+   `SD.h` and `Wire.h` come with either board package, and `bluefruit.h` comes with the RAK4631 one.
+   **RAK3312 only:** NimBLE-Arduino allows 3 connections by default. To connect to 4 peripherals, set `CONFIG_BT_NIMBLE_MAX_CONNECTIONS` to 4 in the library's `nimconfig.h`; otherwise the sketch uses the number the library allows and says so on Serial.
 3. Open `rain_monitor/rain_monitor.ino` (the folder must keep the same name as the `.ino` file, an Arduino requirement) and upload.
 4. With `#define DEBUG 1` (the default), open the Serial monitor at **115200 baud**. The sketch waits up to 3 seconds for it to connect. For deployment set `#define DEBUG 0` near the top of the sketch: Serial is then never started or used, and none of the status messages exist in the build.
 
@@ -227,7 +247,7 @@ raining,rain_24h_mm,seconds_since_last_rain
 
 The example means: not raining, 2.5 mm in the past 24 hours, last rain signal 2 hours ago. The rain total comes from the gauge only, which cannot see drizzle under 0.1 mm, so light leaf-sensor rain events will show `raining = 1` without adding to the total.
 
-Because the logger is a central it no longer advertises, so it cannot be reached by a phone, and **BLE firmware updates (DFU) and the old UART row stream are gone**. Upload over USB.
+Both cores behave the same way on the air (Nordic UART service, one `\r\n`-terminated line per sample). Because the logger is a central it no longer advertises, so it cannot be reached by a phone, and **BLE firmware updates (DFU) and the old UART row stream are gone**. Upload over USB.
 
 ## CSV reference
 
@@ -359,6 +379,7 @@ Every plot has the matplotlib toolbar (zoom, pan, save as PNG). The "Tune the de
 | `# RAK1906 not found` | Module seated in its slot. Logging continues with `nan` air values. |
 | `# GPS not found` | Module and I2C wiring. The logger stops with this message, because every row needs a timestamp. |
 | `# No SD card; logging starts when one is inserted` / `!SD` on OLED | No card detected on the RAK15002 card-detect switch (WB_IO6, low when inserted). Insert one; logging starts about a second later in a new file. |
+| `# NimBLE is limited to fewer connections` (RAK3312) | Raise `CONFIG_BT_NIMBLE_MAX_CONNECTIONS` to 4 in NimBLE-Arduino's `nimconfig.h`. |
 | `# SD card could not be started` | The card is detected but will not initialize. Check it is FAT-formatted. The logger retries every 5 s. |
 | `# No free log file name on SD card` | All 9999 file names are used. Archive or delete old `WET*.CSV` files. |
 | Blank or upside-down OLED | `U8G2_R2` rotates 180 degrees (use `U8G2_R0` for the other way). Confirm the I2C address and module. |
@@ -386,4 +407,4 @@ Every plot has the matplotlib toolbar (zoom, pan, save as PNG). The "Tune the de
 
 ## License
 
-MIT License
+MIT License. Copyright (c) 2026 Rain Monitor contributors.

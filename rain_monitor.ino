@@ -10,12 +10,16 @@
 
   (Formerly the "leaf wetness logger", versions 1-10. Old versions are in archive/.)
 
-  Hardware : RAK4631 core, PHYTOS31 leaf wetness sensor read through an
+  Hardware : RAK4631 core (nRF52840) or RAK3312 core (ESP32-S3), PHYTOS31 leaf wetness sensor read through an
              Adafruit ADS1115 16-bit ADC, RAK1906 (BME680), RAK1921 OLED,
              RAK15002 microSD, u-blox GNSS module (I2C),
              Texas Electronics TR-525M tipping bucket rain gauge
   Libraries: Adafruit ADS1X15, U8g2, Adafruit BME680 (+ Adafruit Unified Sensor),
-             SparkFun u-blox GNSS; SD.h and bluefruit.h are built in
+             SparkFun u-blox GNSS; SD.h is built in.
+             RAK4631: bluefruit.h is built in.
+             RAK3312: NimBLE-Arduino 2.x (Library Manager), board "RAKwireless RAK3112".
+             The sketch picks the right code for the board it is compiled for;
+             the parts that differ are marked BOARD DIFFERENCES.
 
   Wiring:
     PHYTOS31  supply -> 3V3_S,  ground -> GND,  signal -> ADS1115 A0
@@ -85,11 +89,50 @@
 #include <Wire.h>
 #include <SPI.h>
 #include <SD.h>
-#include <bluefruit.h>
 #include <Adafruit_ADS1X15.h>
 #include <U8g2lib.h>
 #include <Adafruit_BME680.h>
 #include <SparkFun_u-blox_GNSS_Arduino_Library.h>
+
+
+// =============================================================================
+//  BOARD DIFFERENCES: RAK4631 (nRF52840) and RAK3312 (ESP32-S3)
+// =============================================================================
+
+#if defined(ARDUINO_ARCH_ESP32)
+#define BOARD_RAK3312 1
+#include <NimBLEDevice.h>
+
+// WisBlock IO pins. The board package normally defines these; the values are
+// the ESP32-S3 GPIOs from the RAK3312 datasheet, used only if it does not.
+#ifndef WB_IO2
+#define WB_IO2 14  // also enables the 3V3_S rail
+#endif
+#ifndef WB_IO3
+#define WB_IO3 41
+#endif
+#ifndef WB_IO6
+#define WB_IO6 39
+#endif
+
+// RAK15002 on the WisBlock SPI bus. The ESP32 needs the SPI pins named.
+const int SD_SPI_CS = 12;
+const int SD_SPI_SCK = 13;
+const int SD_SPI_MISO = 10;
+const int SD_SPI_MOSI = 11;
+
+#define LOG_OPEN_MODE FILE_APPEND  // on the ESP32, FILE_WRITE would erase the file
+const uint32_t CPU_MHZ = 80;       // lower than the 240 default: saves power, BLE still works
+#else
+#define BOARD_RAK4631 1
+#include <bluefruit.h>
+
+#define LOG_OPEN_MODE FILE_WRITE  // on the nRF52, FILE_WRITE appends
+#endif
+
+#ifndef IRAM_ATTR
+#define IRAM_ATTR  // only the ESP32 needs interrupt handlers in RAM
+#endif
 
 
 // =============================================================================
@@ -116,8 +159,8 @@
 // ---- Pins, addresses and names ----
 const int SENSOR_POWER_PIN = WB_IO2;      // enables the 3V3_S power rail
 const uint8_t BME680_I2C_ADDRESS = 0x76;  // RAK1906
-// Each boot starts a new log file: RAIN0001.CSV, RAIN0002.CSV, ... (8.3 names work on any SD library).
-const char* LOG_FILE_PATTERN = "RAIN%04d.CSV";
+// Each boot (or card insertion) starts a new log file: RAIN0001.CSV, RAIN0002.CSV, ... (8.3 names work on any SD library).
+const char* LOG_FILE_PATTERN = "/RAIN%04d.CSV";  // the ESP32 needs the leading /
 const int MAX_LOG_FILES = 9999;
 const int MAX_PERIPHERALS = 4;               // BLE devices the logger will stay connected to
 const int RAIN_GAUGE_PIN = WB_IO3;           // TR-525M reed switch to GND
@@ -241,7 +284,6 @@ Adafruit_ADS1115 adc;                                              // ADS1115
 U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R2, U8X8_PIN_NONE);  // RAK1921, rotated 180 degrees
 Adafruit_BME680 airSensor(&Wire);                                  // RAK1906
 SFE_UBLOX_GNSS gnss;                                               // GPS
-BLEClientUart peripheralUart[MAX_PERIPHERALS];                     // one per connected peripheral
 
 LeafWetness wetness;
 RainHistory rainHistory;  // zero-initialized: empty history, first slot starts at power-on
@@ -354,7 +396,7 @@ AirReading readAir() {
 }
 
 // Runs on every closure of the rain gauge switch. Keep it short: no Serial here.
-void onRainGaugeTip() {
+void IRAM_ATTR onRainGaugeTip() {
   uint32_t nowMs = millis();
   bool isBounce = tipCount > 0 && (nowMs - lastTipTimeMs) < TIP_DEBOUNCE_MS;
   if (isBounce) return;
@@ -580,6 +622,186 @@ long secondsSinceLastRain(const LeafWetness& w, uint32_t nowMs) {
 
 
 // =============================================================================
+//  Bluetooth (BOARD DIFFERENCES: the two stacks work differently)
+// =============================================================================
+//
+// The rest of the sketch only uses these four functions:
+//   startBluetooth()              start scanning for peripherals
+//   maintainBluetooth()           called every loop
+//   connectedPeripheralCount()    how many peripherals are connected
+//   broadcastToPeripherals(msg)   send one line to each of them
+
+#if defined(BOARD_RAK3312)
+
+// ---- RAK3312: NimBLE-Arduino 2.x ----
+// Unlike the nRF52 stack, NimBLE connects from our own code, not from inside the
+// scan callback, so a connection attempt (up to 5 s) happens in maintainBluetooth().
+
+const char* UART_SERVICE_UUID = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E";  // Nordic UART
+const char* UART_RX_UUID = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E";       // we write here
+
+#if defined(CONFIG_BT_NIMBLE_MAX_CONNECTIONS)
+const int PERIPHERAL_SLOTS = MAX_PERIPHERALS < CONFIG_BT_NIMBLE_MAX_CONNECTIONS
+                               ? MAX_PERIPHERALS
+                               : CONFIG_BT_NIMBLE_MAX_CONNECTIONS;
+#else
+const int PERIPHERAL_SLOTS = MAX_PERIPHERALS;
+#endif
+
+NimBLEClient* peripheralClient[MAX_PERIPHERALS];  // one per slot, created when first needed
+NimBLEAddress uartCandidate;                      // a device found by the scan...
+volatile bool uartCandidateFound = false;         // ...waiting for maintainBluetooth() to connect
+
+int connectedPeripheralCount() {
+  int count = 0;
+  for (int i = 0; i < PERIPHERAL_SLOTS; i++) {
+    if (peripheralClient[i] && peripheralClient[i]->isConnected()) count++;
+  }
+  return count;
+}
+
+NimBLERemoteCharacteristic* uartRxCharacteristic(NimBLEClient* client) {
+  NimBLERemoteService* service = client->getService(UART_SERVICE_UUID);
+  return service ? service->getCharacteristic(UART_RX_UUID) : nullptr;
+}
+
+// Remembers the first device that offers the UART service, then stops the scan.
+class UartScanCallbacks : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice* device) override {
+    bool hasRoom = connectedPeripheralCount() < PERIPHERAL_SLOTS;
+    if (!uartCandidateFound && hasRoom && device->isAdvertisingService(NimBLEUUID(UART_SERVICE_UUID))) {
+      uartCandidate = device->getAddress();
+      uartCandidateFound = true;
+      NimBLEDevice::getScan()->stop();
+    }
+  }
+} uartScanCallbacks;
+
+void connectToCandidate() {
+  for (int i = 0; i < PERIPHERAL_SLOTS; i++) {
+    if (peripheralClient[i] && peripheralClient[i]->isConnected()) continue;  // slot in use
+    if (!peripheralClient[i]) peripheralClient[i] = NimBLEDevice::createClient();
+
+    NimBLEClient* client = peripheralClient[i];
+    client->setConnectTimeout(5000);  // milliseconds
+    if (client->connect(uartCandidate) && uartRxCharacteristic(client)) {
+      DEBUG_PRINTLN("# BLE peripheral connected");
+    } else {
+      client->disconnect();  // no usable UART service: let go
+      DEBUG_PRINTLN("# BLE connection failed");
+    }
+    return;
+  }
+}
+
+void maintainBluetooth() {
+  if (uartCandidateFound) {
+    uartCandidateFound = false;
+    connectToCandidate();
+  }
+  // Scan whenever there is room for another peripheral (also after one drops out).
+  NimBLEScan* scan = NimBLEDevice::getScan();
+  if (connectedPeripheralCount() < PERIPHERAL_SLOTS && !scan->isScanning()) {
+    scan->start(0, false);  // 0 = scan until stopped
+  }
+}
+
+void broadcastToPeripherals(const char* message) {
+  char line[40];
+  int length = snprintf(line, sizeof line, "%s\r\n", message);  // same line ending as the RAK4631
+
+  for (int i = 0; i < PERIPHERAL_SLOTS; i++) {
+    if (!peripheralClient[i] || !peripheralClient[i]->isConnected()) continue;
+    NimBLERemoteCharacteristic* rx = uartRxCharacteristic(peripheralClient[i]);
+    if (rx) rx->writeValue((const uint8_t*)line, length, !rx->canWriteNoResponse());
+  }
+}
+
+void startBluetooth() {
+  NimBLEDevice::init("");     // a central: we do not advertise
+  NimBLEDevice::setPower(8);  // dBm
+
+  if (PERIPHERAL_SLOTS < MAX_PERIPHERALS) {
+    DEBUG_PRINTLN("# NimBLE is limited to fewer connections: raise CONFIG_BT_NIMBLE_MAX_CONNECTIONS in nimconfig.h");
+  }
+
+  NimBLEScan* scan = NimBLEDevice::getScan();
+  scan->setScanCallbacks(&uartScanCallbacks, false);
+  scan->setActiveScan(false);
+  scan->setInterval(100);  // milliseconds: scan 50 ms of every 100 ms
+  scan->setWindow(50);
+  scan->start(0, false);
+}
+
+#else
+
+// ---- RAK4631: Bluefruit (nRF52840) ----
+
+BLEClientUart peripheralUart[MAX_PERIPHERALS];  // one per connected peripheral
+
+int connectedPeripheralCount() {
+  return (int)Bluefruit.Central.connected();
+}
+
+// Called for every advertising packet seen while scanning. Connects to devices
+// that offer the Nordic UART service, until MAX_PERIPHERALS are connected.
+void onScanReport(ble_gap_evt_adv_report_t* report) {
+  bool hasRoom = Bluefruit.Central.connected() < MAX_PERIPHERALS;
+  bool offersUart = Bluefruit.Scanner.checkReportForService(report, peripheralUart[0]);
+  if (hasRoom && offersUart) Bluefruit.Central.connect(report);
+  else Bluefruit.Scanner.resume();
+}
+
+// Connection handles count from 0, so a handle doubles as the slot number.
+void onPeripheralConnect(uint16_t connHandle) {
+  bool slotOk = connHandle < MAX_PERIPHERALS;
+  if (!slotOk || !peripheralUart[connHandle].discover(connHandle)) {
+    Bluefruit.disconnect(connHandle);  // no usable UART service: let go
+    return;
+  }
+  DEBUG_PRINTLN("# BLE peripheral connected");
+  if (Bluefruit.Central.connected() < MAX_PERIPHERALS) Bluefruit.Scanner.start(0);  // look for more
+}
+
+void onPeripheralDisconnect(uint16_t connHandle, uint8_t reason) {
+  (void)connHandle;
+  (void)reason;
+  DEBUG_PRINTLN("# BLE peripheral disconnected");  // the scanner restarts itself
+}
+
+void maintainBluetooth() {
+  // Nothing to do: the Bluefruit stack reconnects and rescans by itself.
+}
+
+void broadcastToPeripherals(const char* message) {
+  for (int i = 0; i < MAX_PERIPHERALS; i++) {
+    if (peripheralUart[i].discovered()) peripheralUart[i].println(message);
+  }
+}
+
+void startBluetooth() {
+  // 0 peripheral connections (we do not advertise), MAX_PERIPHERALS central ones.
+  if (!Bluefruit.begin(0, MAX_PERIPHERALS)) {
+    DEBUG_PRINTLN("# Bluetooth failed to start");
+    return;
+  }
+  Bluefruit.setTxPower(8);
+
+  for (int i = 0; i < MAX_PERIPHERALS; i++) peripheralUart[i].begin();
+  Bluefruit.Central.setConnectCallback(onPeripheralConnect);
+  Bluefruit.Central.setDisconnectCallback(onPeripheralDisconnect);
+
+  Bluefruit.Scanner.setRxCallback(onScanReport);
+  Bluefruit.Scanner.restartOnDisconnect(true);
+  Bluefruit.Scanner.setInterval(160, 80);  // units of 0.625 ms: scan 50 ms of every 100 ms
+  Bluefruit.Scanner.useActiveScan(false);
+  Bluefruit.Scanner.start(0);  // scan forever
+}
+
+#endif
+
+
+// =============================================================================
 //  Logging (Serial + SD card)
 // =============================================================================
 
@@ -622,15 +844,10 @@ void formatBroadcast(char* out, size_t outSize, const LeafWetness& w,
 }
 
 // Sends the line to every peripheral that is connected and has the UART service.
-void broadcastToPeripherals(const char* message) {
-  for (int i = 0; i < MAX_PERIPHERALS; i++) {
-    if (peripheralUart[i].discovered()) peripheralUart[i].println(message);
-  }
-}
 
 // Opens and closes the file on every write so a power cut can't corrupt it.
 bool appendToLogFile(const char* line) {
-  File file = SD.open(logFileName, FILE_WRITE);  // FILE_WRITE appends
+  File file = SD.open(logFileName, LOG_OPEN_MODE);  // opens for appending
   if (!file) return false;
   file.println(line);
   file.close();
@@ -671,7 +888,7 @@ void drawDisplay(float leafMv, const AirReading& air, const UtcTime& utc,
            stateName(w.state),
            sdCardReady ? "" : " !SD",
            utc.valid ? "" : " !GPS",
-           (int)Bluefruit.Central.connected());
+           connectedPeripheralCount());
   drawRow(0, text);
 
   // Row 1: leaf reading and dry baseline
@@ -718,37 +935,6 @@ void drawDisplay(float leafMv, const AirReading& air, const UtcTime& utc,
   drawRow(5, text);
 
   oled.sendBuffer();
-}
-
-
-// =============================================================================
-//  Bluetooth callbacks
-// =============================================================================
-
-// Called for every advertising packet seen while scanning. Connects to devices
-// that offer the Nordic UART service, until MAX_PERIPHERALS are connected.
-void onScanReport(ble_gap_evt_adv_report_t* report) {
-  bool hasRoom = Bluefruit.Central.connected() < MAX_PERIPHERALS;
-  bool offersUart = Bluefruit.Scanner.checkReportForService(report, peripheralUart[0]);
-  if (hasRoom && offersUart) Bluefruit.Central.connect(report);
-  else Bluefruit.Scanner.resume();
-}
-
-// Connection handles count from 0, so a handle doubles as the slot number.
-void onPeripheralConnect(uint16_t connHandle) {
-  bool slotOk = connHandle < MAX_PERIPHERALS;
-  if (!slotOk || !peripheralUart[connHandle].discover(connHandle)) {
-    Bluefruit.disconnect(connHandle);  // no usable UART service: let go
-    return;
-  }
-  DEBUG_PRINTLN("# BLE peripheral connected");
-  if (Bluefruit.Central.connected() < MAX_PERIPHERALS) Bluefruit.Scanner.start(0);  // look for more
-}
-
-void onPeripheralDisconnect(uint16_t connHandle, uint8_t reason) {
-  (void)connHandle;
-  (void)reason;
-  DEBUG_PRINTLN("# BLE peripheral disconnected");  // the scanner restarts itself
 }
 
 
@@ -907,12 +1093,29 @@ void waitForGpsFix() {
   sleepGps(GPS_RESYNC_MINUTES);
 }
 
+// RAK3312: the SPI pins must be named, and a card that was removed has to be
+// unmounted before the next one can be mounted. RAK4631: SD.begin() does it all.
+bool beginSdCard() {
+#if defined(BOARD_RAK3312)
+  SPI.begin(SD_SPI_SCK, SD_SPI_MISO, SD_SPI_MOSI, SD_SPI_CS);
+  return SD.begin(SD_SPI_CS);
+#else
+  return SD.begin();
+#endif
+}
+
+void endSdCard() {
+#if defined(BOARD_RAK3312)
+  SD.end();
+#endif
+}
+
 bool readSdDetectSwitch() {
   return digitalRead(SD_DETECT_PIN) == LOW;
 }
 
 void startSdCard() {
-  sdCardReady = SD.begin();
+  sdCardReady = beginSdCard();
   if (!sdCardReady) {
     DEBUG_PRINTLN("# SD card could not be started");
     return;
@@ -940,7 +1143,8 @@ void maintainSdCard() {
   }
   if (raw != sdCardInserted && nowMs - sdDetectChangedMs >= SD_DETECT_DEBOUNCE_MS) {
     sdCardInserted = raw;
-    sdCardReady = false;                // a different card, or none
+    sdCardReady = false;  // a different card, or none
+    endSdCard();
     sdLastTryMs = nowMs - SD_RETRY_MS;  // try straight away
     DEBUG_PRINTLN(sdCardInserted ? "# SD card inserted" : "# SD card removed");
   }
@@ -951,26 +1155,10 @@ void maintainSdCard() {
   }
 }
 
-void startBluetooth() {
-  // 0 peripheral connections (we do not advertise), MAX_PERIPHERALS central ones.
-  if (!Bluefruit.begin(0, MAX_PERIPHERALS)) {
-    DEBUG_PRINTLN("# Bluetooth failed to start");
-    return;
-  }
-  Bluefruit.setTxPower(8);
-
-  for (int i = 0; i < MAX_PERIPHERALS; i++) peripheralUart[i].begin();
-  Bluefruit.Central.setConnectCallback(onPeripheralConnect);
-  Bluefruit.Central.setDisconnectCallback(onPeripheralDisconnect);
-
-  Bluefruit.Scanner.setRxCallback(onScanReport);
-  Bluefruit.Scanner.restartOnDisconnect(true);
-  Bluefruit.Scanner.setInterval(160, 80);  // units of 0.625 ms: scan 50 ms of every 100 ms
-  Bluefruit.Scanner.useActiveScan(false);
-  Bluefruit.Scanner.start(0);  // scan forever
-}
-
 void setup() {
+#if defined(BOARD_RAK3312)
+  setCpuFrequencyMhz(CPU_MHZ);
+#endif
 #if DEBUG
   startDebugSerial();
 #endif
@@ -1001,6 +1189,7 @@ void setup() {
 void loop() {
   maintainGpsClock();
   maintainSdCard();
+  maintainBluetooth();
   uint32_t nowMs = millis();
   if (nowMs - lastSampleMs < SAMPLE_INTERVAL_MS) return;
   lastSampleMs = nowMs;
