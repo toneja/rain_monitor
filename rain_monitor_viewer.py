@@ -8,6 +8,7 @@ WETnnnn.CSV files) and turns them into plots and tables you can read at a glance
 
     python rain_monitor_viewer.py                      open the window, then File > Open
     python rain_monitor_viewer.py RAIN0003.CSV         open a log straight away
+    python rain_monitor_viewer.py RAIN0003.CSV --diary RAINLOG.TXT   also open the diary
     python rain_monitor_viewer.py RAIN0003.CSV --png out/    no window: save every plot as a PNG
 
 Needs: Python 3.9+, pandas, numpy, matplotlib (pip install pandas matplotlib).
@@ -16,9 +17,11 @@ tkinter ships with most Python installs (on Debian/Ubuntu: sudo apt install pyth
 
 import argparse
 import os
+import re
 import sys
 import textwrap
 import time
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -490,6 +493,216 @@ def narrative(d, events):
 
 
 # ---------------------------------------------------------------------------
+#  The diary (RAINLOG.TXT): a plain-text file the logger keeps next to the CSVs.
+#  It holds one "RAIN MONITOR STARTED" block per start-up, then one line per event:
+#      [2026-12-01 08:12:44 UTC] Hourly check: leaf DRY (352 mV); ...
+# ---------------------------------------------------------------------------
+
+DIARY_KINDS = [
+    ("hourly", "Hourly checks"),
+    ("leaf", "Leaf wet/dry changes"),
+    ("sensor", "Sensors"),
+    ("bluetooth", "Bluetooth"),
+    ("gps", "GPS and clock"),
+    ("card", "Memory card"),
+    ("wifi", "Wi-Fi"),
+    ("other", "Other"),
+]
+
+_DIARY_EVENT = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) UTC\] (.*)$")
+_DIARY_FIELD = re.compile(r"^(\s+)(\S.*?)\s*:\s+(.*)$")
+_DIARY_LOC = re.compile(r"(\d+\.\d+) ([NS]), (\d+\.\d+) ([EW])")
+
+
+def diary_kind(text):
+    """Which filter a diary line belongs to."""
+    for prefix, kind in (
+        ("Hourly check", "hourly"),
+        ("Leaf state", "leaf"),
+        ("Air sensor", "sensor"),
+        ("Bluetooth", "bluetooth"),
+        ("GPS", "gps"),
+        ("Memory card", "card"),
+        ("Wi-Fi", "wifi"),
+    ):
+        if text.startswith(prefix):
+            return kind
+    return "other"
+
+
+def _new_run():
+    return {
+        "start": None,
+        "why": "",
+        "program": "",
+        "csv": "",
+        "location": "",
+        "lat": None,
+        "lon": None,
+        "sensors": [],
+        "settings": [],
+        "notes": [],
+        "events": [],
+    }
+
+
+def parse_diary(path):
+    """Read RAINLOG.TXT. Returns {"intro": text, "runs": [one dict per start-up]}.
+
+    Each run holds what the start-up block said plus the event lines that followed it
+    (until the next start-up). Times are UTC datetimes. Lines it does not understand are
+    kept as plain text rather than dropped.
+    """
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+
+    intro, runs = [], []
+    run = None  # the run being filled
+    in_block = False
+    section = None  # "sensors" or "settings" inside a start-up block
+    last_field = None
+
+    for line in lines:
+        if line.startswith("======"):
+            if in_block:
+                in_block = False
+            else:
+                run = _new_run()
+                runs.append(run)
+                in_block = True
+                section = None
+            continue
+        if in_block:
+            if line.strip() == "RAIN MONITOR STARTED":
+                continue
+            if line.strip() == "Sensors:":
+                section = "sensors"
+                continue
+            if line.strip() == "Settings:":
+                section = "settings"
+                continue
+            m = _DIARY_FIELD.match(line)
+            deep = (
+                len(line) - len(line.lstrip()) >= 10
+            )  # a wrapped line of the last field
+            if deep and last_field is not None:
+                last_field[0][last_field[1]] += " " + line.strip()
+                continue
+            if line.strip().startswith("NOTE:"):
+                run["notes"].append(line.strip()[len("NOTE:") :].strip())
+                continue
+            if run["notes"] and line.startswith("        "):  # wrapped note
+                run["notes"][-1] += " " + line.strip()
+                continue
+            if not m:
+                continue
+            indent, key, value = len(m.group(1)), m.group(2).strip(), m.group(3).strip()
+            if indent == 2:
+                section = None
+                names = {
+                    "Started": "start",
+                    "Why it started": "why",
+                    "Program": "program",
+                    "Measurements go to": "csv",
+                    "Location (GPS)": "location",
+                }
+                if key in names:
+                    if names[key] == "start":
+                        try:
+                            run["start"] = datetime.strptime(
+                                value.replace(" UTC", ""), "%Y-%m-%d %H:%M:%S"
+                            )
+                        except ValueError:
+                            run["start"] = None
+                    elif names[key] == "csv":
+                        run["csv"] = value.split()[0]
+                    else:
+                        run[names[key]] = value
+                    last_field = (
+                        (run, names[key])
+                        if names[key] not in ("start", "csv")
+                        else None
+                    )
+            elif section in ("sensors", "settings"):
+                run[section].append(f"{key}: {value}")
+                last_field = (run[section], len(run[section]) - 1)
+            continue
+
+        m = _DIARY_EVENT.match(line)
+        if m and run is not None:
+            when = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+            text = m.group(2)
+            run["events"].append((when, diary_kind(text), text))
+        elif not runs:
+            intro.append(line)
+        elif m is None and line.strip() and run is not None and run["events"]:
+            # a wrapped continuation of the previous event line
+            when, kind, text = run["events"][-1]
+            run["events"][-1] = (when, kind, text + " " + line.strip())
+
+    for run in runs:
+        m = _DIARY_LOC.search(run["location"])
+        if m:
+            lat = float(m.group(1)) * (1 if m.group(2) == "N" else -1)
+            lon = float(m.group(3)) * (1 if m.group(4) == "E" else -1)
+            run["lat"], run["lon"] = lat, lon
+    return {"intro": "\n".join(intro).strip(), "runs": runs}
+
+
+def diary_issues(run):
+    """Sensor lines in a start-up block that need a look."""
+    bad = ("FAILED", "NOT detected", "not found", "none:")
+    return [s for s in run["sensors"] if any(b in s for b in bad)]
+
+
+def diary_run_for_csv(runs, csv_name):
+    """Index of the start-up that wrote this CSV file, or None."""
+    for i, run in enumerate(runs):
+        if run["csv"] and run["csv"].upper() == os.path.basename(csv_name).upper():
+            return i
+    return None
+
+
+def _local(dt, offset_h):
+    return dt + timedelta(hours=offset_h)
+
+
+def diary_run_text(run, kinds, offset_h):
+    """The text pane for one start-up: a list of (text, tag) pieces."""
+    out = []
+    if run["start"] is not None:
+        out.append(
+            (f"Started {_local(run['start'], offset_h):%A %Y-%m-%d %H:%M}\n", "head")
+        )
+    out.append((f"Why: {run['why']}\n", None))
+    out.append((f"Program: {run['program']}\n", None))
+    out.append((f"Writing measurements to: {run['csv']}\n", None))
+    out.append((f"Location: {run['location']}\n", None))
+    for note in run["notes"]:
+        out.append((f"Note: {note}\n", "warn"))
+    out.append(("\nSensors at start-up\n", "head"))
+    for s in run["sensors"]:
+        out.append(("   " + s + "\n", "warn" if s in diary_issues(run) else None))
+    out.append(("\nSettings\n", "head"))
+    for s in run["settings"]:
+        out.append(("   " + s + "\n", None))
+    shown = [e for e in run["events"] if e[1] in kinds]
+    out.append(
+        (
+            f"\nEvents ({len(shown)} shown of {len(run['events'])}; times are local, UTC{offset_h:+g})\n",
+            "head",
+        )
+    )
+    for when, kind, text in shown:
+        out.append((f"{_local(when, offset_h):%m-%d %H:%M:%S}  {text}\n", None))
+    if not shown:
+        out.append(
+            ("   (none: nothing happened, or every kind is switched off above)\n", None)
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
 #  Help text. Shown in the Help tab; the short captions sit at the top of each tab.
 # ---------------------------------------------------------------------------
 
@@ -499,6 +712,8 @@ CAPTIONS = {
     "(color key at the top of the window); orange ticks along the bottom are rain gauge tips. Below: rain "
     "per 10 minutes with the running total, the evidence the logger uses to spot rain, and the air. "
     "Use the toolbar under the plot to zoom and pan.",
+    "Diary": "The logger's own diary (RAINLOG.TXT): one row per start-up, with what it found and what happened until the next "
+    "start-up. It loads by itself when it sits in the same folder as the CSV you open. The blue row is the start-up that wrote the open log.",
     "Rain events": "Each row is one stretch of rain, made by joining rain signals that are close together. "
     "'Leaf leads gauge' is how many minutes the leaf noticed the rain before the first gauge tip "
     "(blank: the gauge never tipped). Click a row to zoom in on it.",
@@ -776,6 +991,48 @@ HELP = [
             (
                 "bullet",
                 "Sliders here do not change the device. To use new values, edit the constants of the same names in rain_monitor.ino.",
+            ),
+        ],
+    ),
+    (
+        "Diary",
+        "The diary",
+        [
+            "Besides the CSV measurement files, the logger keeps a plain-text diary, RAINLOG.TXT, on the same memory card. "
+            "It is added to, never erased, so one diary covers many start-ups and many CSV files.",
+            (
+                "term",
+                "Start-ups (top list)",
+                "One row each time the logger powered up. 'Why' is its best guess at the cause (power switched on, "
+                "power dipped too low, software crashed...). 'Log' is the CSV file that start-up wrote, so you can tell "
+                "which measurements belong to which start-up. 'Issues' counts sensors that were missing at start-up.",
+            ),
+            (
+                "term",
+                "Blue row",
+                "The start-up that wrote the log currently open in the viewer. Open a log and the diary jumps to it.",
+            ),
+            (
+                "term",
+                "Details (bottom)",
+                "What the logger found at that start-up (position, sensors, settings), then every event until the next "
+                "start-up: hourly check-ins, leaf wet/dry changes, sensor changes, memory card removed and put back, "
+                "GPS clock fixes, Bluetooth receivers connecting, and (RAK3312) the Wi-Fi turning on and off. "
+                "Untick a kind to hide it; the hourly checks are the usual noise.",
+            ),
+            (
+                "bullet",
+                "The diary is written in UTC. This tab shows local time using the UTC offset in the toolbar.",
+            ),
+            (
+                "bullet",
+                "Many start-ups in a short time, with 'power dipped too low' or 'watchdog', point at a weak battery, "
+                "a loose connection or a program hang.",
+            ),
+            (
+                "bullet",
+                "Open another diary with 'Open diary...' (for example a copy from a different logger), or start the viewer "
+                "with --diary RAINLOG.TXT.",
             ),
         ],
     ),
@@ -1288,7 +1545,7 @@ def export_png(d, outdir):
 # ---------------------------------------------------------------------------
 
 
-def run_gui(paths, utc_offset):
+def run_gui(paths, utc_offset, diary=None):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
     from tkinter import font as tkfont
@@ -1358,7 +1615,11 @@ def run_gui(paths, utc_offset):
             self.gap = tk.DoubleVar(value=30.0)
             self.tune = {k: tk.DoubleVar(value=v) for k, v in DEFAULTS.items()}
             self._tune_job = None
+            self.diary = None
+            self.diary_path = None
             self._build()
+            if diary:
+                self.load_diary(diary)
             for p in paths:
                 self.open_file(p)
             if not paths:
@@ -1510,6 +1771,55 @@ def run_gui(paths, utc_offset):
                 self.day_tree.column(c, width=70, anchor="e")
             self.day_tree.column("day", width=90, anchor="w")
             self.day_tree.pack(fill="both", expand=True, padx=6)
+
+            # Diary
+            self.t_diary = ttk.Frame(self.tabs)
+            self.tabs.add(self.t_diary, text="Diary")
+            self.add_caption(self.t_diary, "Diary")
+            dbar = ttk.Frame(self.t_diary, padding=(8, 0))
+            dbar.pack(fill="x")
+            ttk.Button(dbar, text="Open diary...", command=self.choose_diary).pack(
+                side="left"
+            )
+            self.diary_label = ttk.Label(dbar, text="No diary loaded.")
+            self.diary_label.pack(side="left", padx=8)
+            dshow = ttk.Frame(self.t_diary, padding=(8, 4))
+            dshow.pack(fill="x")
+            ttk.Label(dshow, text="Show events:").pack(side="left")
+            self.diary_show = {}
+            for kind, label in DIARY_KINDS:
+                var = tk.BooleanVar(value=True)
+                self.diary_show[kind] = var
+                ttk.Checkbutton(
+                    dshow, text=label, variable=var, command=self.show_diary_run
+                ).pack(side="left", padx=4)
+            dcols = ("started", "why", "log", "issues")
+            self.run_tree = ttk.Treeview(
+                self.t_diary, columns=dcols, show="headings", height=6
+            )
+            for c, w in (("started", 170), ("why", 380), ("log", 100), ("issues", 60)):
+                self.run_tree.heading(c, text=c)
+                self.run_tree.column(c, width=w, anchor="w")
+            self.run_tree.tag_configure("mine", background="#DBEAFE")
+            self.run_tree.pack(fill="x", padx=6)
+            self.run_tree.bind("<<TreeviewSelect>>", lambda e: self.show_diary_run())
+            dscroll = ttk.Scrollbar(self.t_diary)
+            dscroll.pack(side="right", fill="y")
+            self.diary_text = tk.Text(
+                self.t_diary,
+                wrap="word",
+                padx=12,
+                pady=8,
+                font=body_font,
+                yscrollcommand=dscroll.set,
+                state="disabled",
+            )
+            dscroll.config(command=self.diary_text.yview)
+            self.diary_text.tag_configure(
+                "head", font=(body_font[0], body_font[1] + 1, "bold"), spacing1=6
+            )
+            self.diary_text.tag_configure("warn", foreground="#B45309")
+            self.diary_text.pack(fill="both", expand=True)
 
             # Timeline
             self.timeline = PlotPane(self.tabs, self, "Timeline")
@@ -1725,6 +2035,87 @@ def run_gui(paths, utc_offset):
             name = self.tabs.tab(self.tabs.select(), "text")
             self.show_help(name)
 
+        # ----- diary -----
+        def choose_diary(self):
+            path = filedialog.askopenfilename(
+                title="Open the diary",
+                filetypes=[("Diary", "*.TXT *.txt"), ("All files", "*.*")],
+            )
+            if path:
+                self.load_diary(path)
+
+        def load_diary(self, path):
+            try:
+                self.diary = parse_diary(path)
+            except Exception as exc:  # a bad file should not end the app
+                messagebox.showerror(
+                    "Could not open diary", f"{os.path.basename(path)}\n\n{exc}"
+                )
+                return
+            self.diary_path = path
+            self.fill_diary()
+
+        def auto_diary(self, log_path):
+            """Load RAINLOG.TXT from the folder of a log, unless it is already loaded."""
+            folder = os.path.dirname(os.path.abspath(log_path))
+            for name in os.listdir(folder):
+                if name.upper() == "RAINLOG.TXT":
+                    path = os.path.join(folder, name)
+                    if path != self.diary_path:
+                        self.load_diary(path)
+                    return
+
+        def fill_diary(self):
+            for row in self.run_tree.get_children():
+                self.run_tree.delete(row)
+            if not self.diary:
+                return
+            runs = self.diary["runs"]
+            mine = (
+                diary_run_for_csv(runs, self.d.attrs["name"])
+                if self.d is not None
+                else None
+            )
+            self.diary_label.config(text=f"{self.diary_path}   ({len(runs)} start-ups)")
+            off = self.offset.get()
+            for i, run in enumerate(runs):
+                when = (
+                    ""
+                    if run["start"] is None
+                    else f"{_local(run['start'], off):%Y-%m-%d %H:%M}"
+                )
+                self.run_tree.insert(
+                    "",
+                    "end",
+                    iid=str(i),
+                    tags=("mine",) if i == mine else (),
+                    values=(when, run["why"], run["csv"], len(diary_issues(run)) or ""),
+                )
+            pick = mine if mine is not None else len(runs) - 1
+            if pick >= 0:
+                self.run_tree.selection_set(str(pick))
+                self.run_tree.see(str(pick))
+            self.show_diary_run()
+
+        def show_diary_run(self):
+            t = self.diary_text
+            t.config(state="normal")
+            t.delete("1.0", "end")
+            sel = self.run_tree.selection()
+            if not self.diary or not sel:
+                intro = (
+                    self.diary["intro"]
+                    if self.diary
+                    else "Open the diary (RAINLOG.TXT) from the memory card."
+                )
+                t.insert("end", intro)
+            else:
+                kinds = {k for k, v in self.diary_show.items() if v.get()}
+                run = self.diary["runs"][int(sel[0])]
+                for text, tag in diary_run_text(run, kinds, self.offset.get()):
+                    t.insert("end", text, tag or ())
+            t.config(state="disabled")
+
         # ----- loading -----
         def choose_files(self):
             files = filedialog.askopenfilenames(
@@ -1777,6 +2168,7 @@ def run_gui(paths, utc_offset):
             self.picker["values"] = list(self.logs)
             self.picker.set(name)
             self.set_data(d)
+            self.auto_diary(path)
             self.tabs.select(self.t_over)  # a newly opened log starts on the Overview
 
         def pick(self):
@@ -1819,6 +2211,7 @@ def run_gui(paths, utc_offset):
                 text=f"{d.attrs['name']}:  {len(d):,} rows,  {d['t'].iloc[0]:%Y-%m-%d %H:%M} to "
                 f"{d['t'].iloc[-1]:%Y-%m-%d %H:%M}   (local offset UTC{self.offset.get():+g})"
             )
+            self.fill_diary()
             self.draw_visible()
 
         # ----- events -----
@@ -1923,6 +2316,9 @@ def main():
         "--png", metavar="DIR", help="do not open a window: write every plot to DIR"
     )
     ap.add_argument(
+        "--diary", metavar="FILE", help="open this diary (RAINLOG.TXT) as well"
+    )
+    ap.add_argument(
         "--utc-offset",
         type=float,
         default=None,
@@ -1938,7 +2334,7 @@ def main():
         for f in a.files:
             export_png(load_log(f, offset), a.png)
     else:
-        run_gui(a.files, offset)
+        run_gui(a.files, offset, a.diary)
 
 
 if __name__ == "__main__":

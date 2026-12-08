@@ -18,7 +18,9 @@ The rain and wetness logic (v8, extended in v10) is deliberately simple: a **lev
 - Wet/dry from the sensor's height above a dry baseline it learns itself (no calibration endpoints), and rain from a rise of a few mV in 10 minutes or a gauge tip: **RAIN**, **WET** (rain stopped, leaf still wet), **DEW** (wet with no rain seen), **DRY**
 - Wet duration, dry duration, time since last rain, and cumulative wet time
 - Air temperature, humidity and dew point from a shielded Adafruit SHT31-D when it is present and working, otherwise from the BME680 inside the box. The sensor used is shown on the display and recorded in every CSV row (logged for context, not used to classify)
-- A plain-language diary file (`RAINLOG.TXT`) on the SD card: one entry per start-up, an hourly note, and a line for anything notable
+- A plain-language diary file (`RAINLOG.TXT`) on the SD card: one entry per start-up, an hourly note, and a line for anything notable. The log viewer has a Diary tab for it
+- **RAK3312 only:** a simple web page for downloading the log files. The user button turns the Wi-Fi network on and off (off by default), with no password. See [Web page](#web-page-rak3312-only)
+- **RAK3312 only:** Bluetooth scanning stops 5 minutes after start-up to save battery
 - Cumulative degree-days above 0 degC (`DEGREE_DAY_BASE_C`), integrated every sample from the air temperature and logged as `degree_days`. Not saved across resets
 - Tipping bucket rain gauge (TR-525M) on `WB_IO3`: interrupt-driven tip counting with debounce, logged as tips per sample, running total, rainfall in mm and time since the last tip. A tip also counts as a rain signal for the state logic
 - UTC timestamps from a u-blox GPS on every row: startup blocks until the GPS has the date and time, and the OLED shows `Waiting for GPS fix` with the satellite count and time waited
@@ -40,6 +42,8 @@ The rain and wetness logic (v8, extended in v10) is deliberately simple: a **lev
 | TR-525M rain gauge | Logged live in `WET0003.CSV` (one tip). Tip counting and debounce are also checked in a desktop test build |
 | RAK3312 (ESP32-S3) build | Not yet. The sketch compiles for both cores in a desktop test build with stand-in libraries; the NimBLE calls were written from the library's 2.x documentation and have not been compiled against the real libraries or run on hardware |
 | SHT31-D air sensor, air-sensor fallback and `RAINLOG.TXT` diary | Not yet. Checked in a desktop test build with simulated sensors (SHT31 present, failing and recovering, missing; no card at start-up); not run on hardware |
+| Web page, Wi-Fi button and 5-minute Bluetooth scan limit (RAK3312) | Not yet. Checked in a desktop test build with stand-in `WiFi`, `WebServer` and `NimBLE` libraries (button toggling, page and downloads, shutdown, auto-off, scan stop); not run on hardware, and not compiled against the real ESP32 libraries |
+| Viewer Diary tab | Run with real tkinter against diaries from the desktop test build and a hand-made multi-start-up diary; not yet used with a diary from a real logger |
 | RAK1921 OLED | Not yet |
 | microSD logging | Not yet |
 
@@ -70,8 +74,12 @@ The sketch chooses the right code from the board you compile for. The difference
 | Log file path in the code | `/RAINnnnn.CSV` | same. The ESP32 needs the leading `/` (the file is still `RAINnnnn.CSV` on the card), and it opens the file with `FILE_APPEND` because its `FILE_WRITE` erases the file |
 | Connecting to a peripheral | handled inside the stack | done from the main loop; a connection attempt can hold up one sample by up to 5 s |
 | CPU speed | 64 MHz | set to 80 MHz (`CPU_MHZ`) to save power |
+| Bluetooth scanning | continuous | the first `BLE_SCAN_MINUTES` (5) after start-up, then never again until a reset |
+| Wi-Fi and web page | none | open network and download page, switched by the user button (`WB_SW1`) |
 
-**Power.** The ESP32-S3 draws considerably more than the nRF52840, mostly because continuous Bluetooth scanning keeps its radio busy. As a rough guess, expect the whole logger to draw about 70-90 mA at 3.3 V instead of about 35-40 mA (with the GPS asleep), which roughly doubles the daily energy use. Check this against your battery and panel, or scan less often by reducing the scan window in `startBluetooth()`.
+**Power.** The ESP32-S3 draws considerably more than the nRF52840, mostly while its radio is busy. Bluetooth scanning therefore stops `BLE_SCAN_MINUTES` (5) after start-up, and Wi-Fi is off unless someone presses the button (and switches itself off after `WIFI_AUTO_OFF_MINUTES` without use). With both radios idle the logger should draw much less than with continuous scanning, but these are estimates, not measurements: log the real current before relying on them. While Wi-Fi is on, expect roughly an extra 80-120 mA, which is fine for minutes but not for days.
+
+**After the scan window closes** the logger only keeps the Bluetooth receivers that were connected within it. A receiver that disconnects later (out of range, battery, reboot) is **not** found again until the logger restarts, so switch the receivers on before or soon after powering the logger.
 
 ### Wiring
 
@@ -111,7 +119,7 @@ The reed switch has no polarity. The sketch turns on the pin's internal pull-up,
    - SparkFun u-blox GNSS Arduino Library
    - **RAK3312 only:** NimBLE-Arduino, version 2.x
 
-   `SD.h` and `Wire.h` come with either board package, and `bluefruit.h` comes with the RAK4631 one.
+   `SD.h`, `Wire.h` and (RAK3312) `WiFi.h` and `WebServer.h` come with the board packages, and `bluefruit.h` comes with the RAK4631 one.
    **RAK3312 only:** NimBLE-Arduino allows 3 connections by default. To connect to 4 peripherals, set `CONFIG_BT_NIMBLE_MAX_CONNECTIONS` to 4 in the library's `nimconfig.h`; otherwise the sketch uses the number the library allows and says so on Serial.
 3. Open `rain_monitor/rain_monitor.ino` (the folder must keep the same name as the `.ino` file, an Arduino requirement) and upload.
 4. With `#define DEBUG 1` (the default), open the Serial monitor at **115200 baud**. The sketch waits up to 3 seconds for it to connect. For deployment set `#define DEBUG 0` near the top of the sketch: Serial is then never started or used, and none of the status messages exist in the build.
@@ -145,6 +153,11 @@ All tunables are at the top of the sketch. Millivolt values are the sensor's out
 | `SHT31_I2C_ADDRESS` | `0x44` | Use `0x45` if the SHT31-D's ADR pad is tied high |
 | `SHT_RETRY_MS` | 60000 | How often a missing or failed SHT31 is looked for again (the BME680 is used meanwhile) |
 | `NOTES_STATUS_MINUTES` | 60 | How often a status note is added to the diary file |
+| `BLE_SCAN_MINUTES` | 5 | **RAK3312 only.** Bluetooth scanning stops this long after start-up and does not start again until a reset |
+| `WIFI_BUTTON_PIN` | `WB_SW1` | **RAK3312 only.** Pin of the user button that turns Wi-Fi and the web page on and off (see [the button](#the-button)) |
+| `WIFI_BUTTON_PRESSED` | `LOW` | Pin level while the button is pressed |
+| `BUTTON_DEBOUNCE_MS` | 50 | Button changes shorter than this are ignored |
+| `WIFI_AUTO_OFF_MINUTES` | 30 | Wi-Fi switches itself off after this long with no web page request, so a forgotten press does not drain the battery |
 | `GPS_RESYNC_MINUTES` | 360 | How often the sleeping GPS wakes to correct the internal clock |
 | `GPS_RETRY_MINUTES` | 30 | Sleep time before trying again after a wake-up found no fix |
 | `GPS_SYNC_TIMEOUT_S` | 180 | How long a wake-up waits for the time before giving up |
@@ -224,6 +237,37 @@ You can see which one is in use in three places: the end of OLED row 0 (`SHT` or
 
 This is a heuristic from one leaf sensor. It cannot distinguish every case (see Limitations).
 
+## Web page (RAK3312 only)
+
+The RAK3312 can host a small web page so you can copy the log files with a phone or laptop, without taking the SD card out. It is **off by default** and costs battery while on, so it is meant for a visit to the vineyard, not for continuous use.
+
+**To use it**
+
+1. Press the user button (`WB_SW1` on the RAK19001) once. The OLED rows 4 and 5 now show the network name and the address. The diary notes the time.
+2. On your phone or laptop join the open Wi-Fi network **`RainMonitor-XXXX`** (the last four characters are from the device, so each logger has its own name). There is **no password**.
+3. Open **http://192.168.4.1** in a browser. (Some phones say the network has no internet and offer to drop it: keep it.)
+4. The page shows the status (time, leaf state, air, rain in the last 24 hours, time since rain) and a list of the files on the card with their sizes. Tap a file to download it: the `RAINnnnn.CSV` logs and the `RAINLOG.TXT` diary.
+5. When done, tap **Turn off Wi-Fi and this page** at the bottom of the page, or press the button again. The network disappears.
+
+Wi-Fi also switches itself off after `WIFI_AUTO_OFF_MINUTES` (30) without any request. This was not part of the original request; it is a battery safeguard you can raise or set to a very large number.
+
+**Things to know**
+
+- **No authentication.** Anyone within Wi-Fi range while it is on can download the files and shut it down. The files only hold weather data and the logger's location, but do not leave it on in a public place. Only `RAIN*.CSV` and `RAIN*.TXT` files can be downloaded.
+- **Measuring pauses during a download.** The web server runs in the main loop, so a large file stops sampling and Bluetooth sending for as long as the download takes (a few seconds for a day of data, longer for many weeks). Rows sampled in the gap are missed. Download between samples of interest, and keep files small by restarting the logger now and then (each start makes a new file).
+- **The file being written right now** can be downloaded too. It is complete up to the last row written.
+- **The Wi-Fi radio and the Bluetooth radio share one antenna** in the ESP32-S3, so Bluetooth traffic may be slower while the web page is on.
+
+### The button
+
+The sketch uses `WB_SW1`, the user button on the RAK19001 base board. RAK's documentation lists that button for the RAK4631 and RAK11200 cores, and the RAK3312 datasheet does not give the pin a GPIO number, so **it is not confirmed that the button reaches the RAK3312.** If the Wi-Fi never starts when you press it:
+
+- check whether your board package defines `WB_SW1` (the sketch compiles either way). If it does not, the sketch falls back to GPIO 38 (`WB_IO5`), active low, with the internal pull-up;
+- if neither works, wire a push button between `WB_IO5` and GND (any other free pin works too: set `WIFI_BUTTON_PIN`);
+- if your button is active high, set `WIFI_BUTTON_PRESSED` to `HIGH`.
+
+This is untested on hardware.
+
 ## Output
 
 ### OLED (6 rows)
@@ -236,6 +280,8 @@ This is a heuristic from one leaf sensor. It cannot distinguish every case (see 
 | 3 | Time wet or dry | `Wet for 1h 12m` |
 | 4 | Time since rain was last detected (leaf rise or gauge tip) | `Rain 4h 10m ago` |
 | 5 | Rain gauge total and time since its last tip | `Gauge 12.3mm 4m 05s` |
+
+While the Wi-Fi is on (RAK3312), rows 4 and 5 show `SSID RainMonitor-XXXX` and `http://192.168.4.1` instead of the rain and gauge lines.
 
 Warnings on row 0: `!SD` means there is no card logging (missing, removed, or failed to start), `!GPS` means the clock was never set from the GPS (it should not appear in normal use).
 
@@ -256,7 +302,7 @@ Besides the CSV data files, the logger keeps a plain-language diary on the card,
 
 - **A block at every start-up** with the date and time, why it restarted (power switched on, power dipped, software crash, watchdog reset, reset button), the program and board, **which CSV file this run is writing**, the GPS location (latitude, longitude, altitude, accuracy, a map link), and the state of every part: leaf sensor, which air sensor is in use, SHT31, BME680, rain gauge, GPS, display, memory card and Bluetooth.
 - **An hourly note** (`NOTES_STATUS_MINUTES`): leaf state, air reading and which sensor gave it, rain in the last 24 hours, time since rain, receivers connected, and how long the monitor has been running.
-- **A line when something notable happens**: the leaf state changes (rain started, leaf dried, dew), the air sensor changes between SHT31 and BME680, a Bluetooth receiver connects or drops, the GPS re-syncs the clock or cannot find the time, and a memory card is put back (with the CSV file it now writes to). A card removal cannot be written to the card, so it is reported when the card returns.
+- **A line when something notable happens**: the leaf state changes (rain started, leaf dried, dew), the air sensor changes between SHT31 and BME680, a Bluetooth receiver connects or drops, the GPS re-syncs the clock or cannot find the time, and a memory card is put back (with the CSV file it now writes to). A card removal cannot be written to the card, so it is reported when the card returns. On the RAK3312 the Wi-Fi being switched on or off (and by what: button, web page or time-out) and the end of Bluetooth scanning are also noted, and the start-up block lists these settings.
 
 Times are UTC. If no card is in at start-up, the start-up block is written when a card is first inserted, with a note saying so. Example:
 
@@ -382,6 +428,7 @@ print(daily_wet_hours)
 pip install -r viewer/requirements.txt
 python viewer/rain_monitor_viewer.py                     # then Open CSV...
 python viewer/rain_monitor_viewer.py RAIN0003.CSV        # open a log directly
+python viewer/rain_monitor_viewer.py RAIN0003.CSV --diary RAINLOG.TXT   # and a diary
 python viewer/rain_monitor_viewer.py RAIN0003.CSV --png plots/   # no window: save every plot as a PNG
 ```
 
@@ -392,6 +439,7 @@ tkinter comes with most Python installs (on Debian/Ubuntu: `sudo apt install pyt
 | Help | What the device measures, the color key, a glossary, and a guide to each tab |
 | Overview | The log in plain words, a summary (rain, wet time, events, air) and a day-by-day table |
 | Timeline | Leaf reading shaded by state (RAIN, WET, DEW) with gauge tips, rain per 10 minutes and the running total, the rain evidence the firmware sees, and the air |
+| Diary | The logger's diary (`RAINLOG.TXT`). A list of start-ups (when, why, which CSV file, how many sensors were missing), and below it the details of the one you select: position, sensors, settings and every event until the next start-up, with filters (hourly checks, leaf changes, sensors, Bluetooth, GPS, memory card, Wi-Fi). It loads by itself when `RAINLOG.TXT` is in the same folder as the CSV you open, the start-up that wrote the open log is highlighted and selected, and **Open diary...** loads one from anywhere. Times are shown in your local offset |
 | Rain events | Every rain event with its tips, duration, how many minutes the leaf noticed the rain before the gauge did, and a zoomed plot of the one you click. Events with no tip are the light rain or drizzle the gauge missed (or false alarms) |
 | Rain intensity | Leaf zig-zag against the gauge's rain rate, and hour by hour |
 | Day by hour | One row per day, one cell per hour: dry, wet or raining, with gauge tips drawn on top |
@@ -414,6 +462,8 @@ Every plot has the matplotlib toolbar (zoom, pan, save as PNG). The "Tune the de
 - **Rain gauge counts are since boot.** A reset sets `tips_total` and `rain_mm` back to zero. A bucket that has not yet tipped holds some water, so the log lags the actual rain by up to 0.1 mm and by the time the next tip takes.
 - **No real-time clock.** Durations and `uptime_s` restart at every reset, and so do the baseline and totals. Real dates come from the GPS, and startup waits for it.
 - **GPS sleeps to save power.** After the first fix the GPS is put into its backup (off) mode, which saves roughly 25-40 mA, and timestamps come from the internal clock (about a second of drift per day). Every `GPS_RESYNC_MINUTES` it wakes and corrects the clock, usually within a minute or two, then sleeps again. If a wake-up gets no fix the clock keeps running and the GPS tries again after `GPS_RETRY_MINUTES`. This is checked in a desktop test build only; if your module takes much longer than a minute to wake, raise `GPS_SYNC_TIMEOUT_S`.
+- **Wi-Fi has no password** and pauses sampling while a file downloads (see [Web page](#web-page-rak3312-only)).
+- **After the first 5 minutes the RAK3312 does not scan for Bluetooth receivers**, so a receiver that drops out is not reconnected until the logger restarts.
 - **No GPS, no logging.** Startup blocks until the GPS has the date and time, so a missing or blocked antenna stops the logger after boot.
 - **One sensor cannot always separate dew, fog, drizzle and irrigation.** The `state` column is a best guess from the rate of rise.
 - **Wet surfaces dry slowly.** In `WET0003.CSV` the sensor stayed 80-150 mV above its dry level for 14 hours of dark, cloudy, humid weather, and only started to dry in sun.
@@ -434,6 +484,10 @@ Every plot has the matplotlib toolbar (zoom, pan, save as PNG). The "Tune the de
 | OLED row 0 ends in `BME` when you expected `SHT` | The SHT31 is not answering; see the diary for when it last switched. |
 | `# GPS not found` | Module and I2C wiring. The logger stops with this message, because every row needs a timestamp. |
 | `# No SD card; logging starts when one is inserted` / `!SD` on OLED | No card detected on the RAK15002 card-detect switch (WB_IO6, low when inserted). Insert one; logging starts about a second later in a new file. |
+| Button does nothing / no `RainMonitor-XXXX` network (RAK3312) | `WB_SW1` may not be connected on the RAK3312; see [the button](#the-button). Wait a few seconds after pressing. Check the OLED rows 4-5 and the diary for "Wi-Fi and web page turned on". |
+| Phone joins `RainMonitor-XXXX` but the page does not open | Use the address `http://192.168.4.1` (not https). Turn off mobile data, and keep the connection when the phone says there is no internet. |
+| Rows missing from the CSV around a Wi-Fi visit | Expected: a download pauses sampling. |
+| A Bluetooth receiver stopped receiving (RAK3312) | Scanning stopped 5 minutes after start-up. Restart the logger with the receiver on. |
 | `# NimBLE is limited to fewer connections` (RAK3312) | Raise `CONFIG_BT_NIMBLE_MAX_CONNECTIONS` to 4 in NimBLE-Arduino's `nimconfig.h`. |
 | `# SD card could not be started` | The card is detected but will not initialize. Check it is FAT-formatted. The logger retries every 5 s. |
 | `# No free log file name on SD card` | All 9999 file names are used. Archive or delete old `WET*.CSV` files. |

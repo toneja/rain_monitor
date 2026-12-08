@@ -18,7 +18,8 @@
   Libraries: Adafruit ADS1X15, U8g2, Adafruit SHT31, Adafruit BME680
              (+ Adafruit Unified Sensor), SparkFun u-blox GNSS; SD.h is built in.
              RAK4631: bluefruit.h is built in.
-             RAK3312: NimBLE-Arduino 2.x (Library Manager), board "RAKwireless RAK3112".
+             RAK3312: NimBLE-Arduino 2.x (Library Manager), board "RAKwireless RAK3112";
+             WiFi.h and WebServer.h are built in.
              The sketch picks the right code for the board it is compiled for;
              the parts that differ are marked BOARD DIFFERENCES.
 
@@ -87,6 +88,12 @@
   is used instead, and the sketch checks again for the SHT31 every minute. The
   sensor used is shown on the OLED (SHT or BME) and in the air_sensor CSV column.
 
+  Web server (RAK3312 only): the user button (WB_SW1) turns on a Wi-Fi network (no
+  password) and a web page where the CSV files and the diary can be downloaded.
+  It is off at start-up and switches itself off after WIFI_AUTO_OFF_MINUTES
+  without use. To save battery the RAK3312 scans for Bluetooth receivers for
+  only the first BLE_SCAN_MINUTES after start-up.
+
   Diary: besides the CSV file, a plain-language text file RAINLOG.TXT is added to
   on the SD card: a block at every start-up (time, why it restarted, GPS location,
   which sensors work, which CSV file is being written), a note about once an hour,
@@ -121,6 +128,8 @@
 #if defined(ARDUINO_ARCH_ESP32)
 #define BOARD_RAK3312 1
 #include <NimBLEDevice.h>
+#include <WiFi.h>
+#include <WebServer.h>
 
 // WisBlock IO pins. The board package normally defines these; the values are
 // the ESP32-S3 GPIOs from the RAK3312 datasheet, used only if it does not.
@@ -133,6 +142,21 @@
 #ifndef WB_IO6
 #define WB_IO6 39
 #endif
+
+// The user button on the RAK19001 base board (the WB_SW1 pin) switches Wi-Fi and
+// the web server on and off. RAK documents SW1 only for the RAK4631 and RAK11200
+// cores, so if the RAK3312 board package does not define WB_SW1, the sketch falls
+// back to WB_IO5 (GPIO 38): wire a push button between WB_IO5 and GND, or change
+// the pin below.
+#ifndef WB_SW1
+#define WB_SW1 38
+#endif
+
+const int WIFI_BUTTON_PIN = WB_SW1;
+const int WIFI_BUTTON_PRESSED = LOW;  // the pin reads this while the button is held
+const uint32_t BUTTON_DEBOUNCE_MS = 50;
+const uint32_t WIFI_AUTO_OFF_MINUTES = 30;  // Wi-Fi switches itself off after this long without use (0 = never)
+const uint32_t BLE_SCAN_MINUTES = 5;        // scan for Bluetooth receivers only this long after start-up (0 = always)
 
 // RAK15002 on the WisBlock SPI bus. The ESP32 needs the SPI pins named.
 const int SD_SPI_CS = 12;
@@ -744,6 +768,8 @@ const int PERIPHERAL_SLOTS = MAX_PERIPHERALS < CONFIG_BT_NIMBLE_MAX_CONNECTIONS
 const int PERIPHERAL_SLOTS = MAX_PERIPHERALS;
 #endif
 
+bool bleScanningDone = false;  // the scan time is up: no more scanning until a restart
+uint32_t bleScanStartMs = 0;
 NimBLEClient* peripheralClient[MAX_PERIPHERALS];  // one per slot, created when first needed
 NimBLEAddress uartCandidate;                      // a device found by the scan...
 volatile bool uartCandidateFound = false;         // ...waiting for maintainBluetooth() to connect
@@ -795,8 +821,22 @@ void maintainBluetooth() {
     uartCandidateFound = false;
     connectToCandidate();
   }
-  // Scan whenever there is room for another peripheral (also after one drops out).
+  if (bleScanningDone) return;
+
+  // Scanning keeps the radio busy, so it stops for good after BLE_SCAN_MINUTES.
   NimBLEScan* scan = NimBLEDevice::getScan();
+  bool timeIsUp = BLE_SCAN_MINUTES > 0 && millis() - bleScanStartMs >= BLE_SCAN_MINUTES * 60UL * 1000UL;
+  if (timeIsUp) {
+    scan->stop();
+    bleScanningDone = true;
+    DEBUG_PRINTLN("# BLE scanning stopped");
+    diaryEvent("Bluetooth scanning stopped after %lu minutes to save battery. %d receiver(s) connected. "
+               "A receiver that disconnects now will not be found again until the monitor restarts.",
+               (unsigned long)BLE_SCAN_MINUTES, connectedPeripheralCount());
+    return;
+  }
+
+  // Scan whenever there is room for another peripheral (also after one drops out).
   if (connectedPeripheralCount() < PERIPHERAL_SLOTS && !scan->isScanning()) {
     scan->start(0, false);  // 0 = scan until stopped
   }
@@ -827,6 +867,7 @@ void startBluetooth() {
   scan->setActiveScan(false);
   scan->setInterval(100);  // milliseconds: scan 50 ms of every 100 ms
   scan->setWindow(50);
+  bleScanStartMs = millis();
   scan->start(0, false);
 }
 
@@ -1129,6 +1170,12 @@ void writeStartupBlock() {
   diaryLine("    Memory card        : working");
   diaryLine("    Bluetooth          : %s", bluetoothStarted ? "scanning for receivers" : "FAILED to start");
   diaryLine("  Settings:");
+#if defined(BOARD_RAK3312)
+  diaryLine("    Wi-Fi / web page   : off at start-up; the user button turns it on (it switches itself off");
+  diaryLine("                         after %lu minutes without use).", (unsigned long)WIFI_AUTO_OFF_MINUTES);
+  diaryLine("    Bluetooth scanning : for the first %lu minutes after start-up only, to save battery.",
+            (unsigned long)BLE_SCAN_MINUTES);
+#endif
   diaryLine("    Rain counts as \"active\" for %lu minutes after the last rain signal.",
             (unsigned long)(RAIN_HOLD_MS / 60000));
   diaryLine("==================================================================");
@@ -1195,6 +1242,215 @@ void updateDiary(float leafMv, const AirReading& air, uint32_t nowMs) {
 
 
 // =============================================================================
+//  Wi-Fi and web server (BOARD DIFFERENCES: RAK3312 only)
+// =============================================================================
+//
+// The rest of the sketch only uses these:
+//   maintainWifi()   called every loop: reads the button, serves web pages
+//   wifiIsOn()       true while the network is up
+//   wifiName         the network name, shown on the display
+
+#if defined(BOARD_RAK3312)
+
+WebServer webServer(80);
+bool wifiOn = false;
+bool wifiStopRequested = false;  // set by the web page's shut-down button
+uint32_t wifiLastActivityMs = 0;
+char wifiName[24] = "";
+bool buttonRaw = false;  // debouncing of the Wi-Fi button
+bool buttonStable = false;
+uint32_t buttonChangedMs = 0;
+
+bool wifiIsOn() {
+  return wifiOn;
+}
+
+// Only the data files can be downloaded, never anything else on the card.
+bool isDownloadableName(const char* name) {
+  size_t length = strlen(name);
+  if (length < 9 || length > 20 || strncasecmp(name, "RAIN", 4) != 0) return false;
+  if (strchr(name, '/') || strchr(name, '\\') || strstr(name, "..")) return false;
+  return strcasecmp(name + length - 4, ".CSV") == 0 || strcasecmp(name + length - 4, ".TXT") == 0;
+}
+
+void formatFileSize(size_t bytes, char* out, size_t outSize) {
+  if (bytes >= 1024UL * 1024) snprintf(out, outSize, "%.1f MB", bytes / 1048576.0);
+  else snprintf(out, outSize, "%u KB", (unsigned)((bytes + 1023) / 1024));
+}
+
+void sendFileRow(const char* name, size_t bytes) {
+  char size[16], row[200];
+  formatFileSize(bytes, size, sizeof size);
+  snprintf(row, sizeof row, "<tr><td><a href=\"/download?file=%s\">%s</a></td><td>%s</td></tr>", name, name, size);
+  webServer.sendContent(row);
+}
+
+void handleRoot() {
+  wifiLastActivityMs = millis();
+  char text[160], when[32];
+
+  webServer.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  webServer.send(200, "text/html", "");
+  webServer.sendContent(
+    "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    "<title>Rain Monitor</title><style>"
+    "body{font-family:sans-serif;max-width:40em;margin:1em auto;padding:0 1em;line-height:1.4}"
+    "td{padding:.2em 1em .2em 0}button{font-size:1em;padding:.6em 1em}.note{color:#555;font-size:.9em}"
+    "</style></head><body><h1>Rain Monitor</h1>");
+
+  // Where things stand right now
+  uint32_t nowMs = millis();
+  formatReadableTime(readUtcTime(), when, sizeof when);
+  snprintf(text, sizeof text, "<p>%s<br>Leaf: <b>%s</b>", when, stateName(wetness.state));
+  webServer.sendContent(text);
+  if (lastAir.valid) {
+    snprintf(text, sizeof text, "<br>Air: %.1f &deg;C, %.0f %% humidity (%s sensor)",
+             lastAir.temperatureC, lastAir.humidityPercent, airSourceName(lastAir.source));
+    webServer.sendContent(text);
+  }
+  snprintf(text, sizeof text, "<br>Rain in the last 24 hours: %.1f mm", rainLast24hMm(rainHistory));
+  webServer.sendContent(text);
+  if (wetness.everRained) {
+    char since[16];
+    formatDuration(secondsSinceLastRain(wetness, nowMs), since, sizeof since);
+    snprintf(text, sizeof text, "<br>Last rain: %s ago</p>", since);
+  } else {
+    snprintf(text, sizeof text, "<br>Last rain: none seen since start-up</p>");
+  }
+  webServer.sendContent(text);
+
+  // The files on the card
+  webServer.sendContent("<h2>Data files</h2>");
+  if (!sdCardReady) {
+    webServer.sendContent("<p>There is no memory card in the monitor right now.</p>");
+  } else {
+    webServer.sendContent("<table>");
+    File root = SD.open("/");
+    for (File file = root.openNextFile(); file; file = root.openNextFile()) {
+      const char* name = strrchr(file.name(), '/');
+      name = name ? name + 1 : file.name();  // some versions return the full path
+      if (!file.isDirectory() && isDownloadableName(name)) sendFileRow(name, file.size());
+    }
+    root.close();
+    webServer.sendContent("</table><p class=\"note\">RAINLOG.TXT is the diary. The RAINnnnn.CSV files hold the measurements; "
+                          "the newest is the one being written now.</p>");
+  }
+
+  char footer[320];
+  snprintf(footer, sizeof footer,
+           "<h2>Wi-Fi</h2><form method=\"post\" action=\"/shutdown\"><button>Turn off Wi-Fi and this page</button></form>"
+           "<p class=\"note\">It turns on again with the button on the monitor, and it also turns off by itself "
+           "after %lu minutes without use.</p></body></html>",
+           (unsigned long)WIFI_AUTO_OFF_MINUTES);
+  webServer.sendContent(footer);
+  webServer.sendContent("");  // ends the page
+}
+
+void handleDownload() {
+  wifiLastActivityMs = millis();
+  String name = webServer.arg("file");
+  if (!sdCardReady || !isDownloadableName(name.c_str())) {
+    webServer.send(404, "text/plain", "No such file");
+    return;
+  }
+  File file = SD.open(("/" + name).c_str(), FILE_READ);
+  if (!file) {
+    webServer.send(404, "text/plain", "No such file");
+    return;
+  }
+  webServer.sendHeader("Content-Disposition", "attachment; filename=\"" + name + "\"");
+  webServer.streamFile(file, name.endsWith(".TXT") || name.endsWith(".txt") ? "text/plain" : "text/csv");
+  file.close();
+  wifiLastActivityMs = millis();  // a long download is not "no activity"
+}
+
+void handleShutdown() {
+  webServer.send(200, "text/html",
+                 "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head>"
+                 "<body style=\"font-family:sans-serif\"><h1>Wi-Fi is turning off</h1>"
+                 "<p>Press the button on the monitor to turn it on again.</p></body></html>");
+  wifiStopRequested = true;  // done in maintainWifi(), after the reply is sent
+}
+
+void handleNotFound() {
+  webServer.send(404, "text/plain", "Not found. Go to the home page.");
+}
+
+void startWifi(const char* reason) {
+  if (wifiOn) return;
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  snprintf(wifiName, sizeof wifiName, "RainMonitor-%02X%02X", mac[4], mac[5]);  // unique per monitor
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(wifiName);  // no password: anyone in range can connect
+  webServer.begin();
+  wifiOn = true;
+  wifiStopRequested = false;
+  wifiLastActivityMs = millis();
+  diaryEvent("Wi-Fi and web page turned on (%s). Connect to the network \"%s\" and open http://%s",
+             reason, wifiName, WiFi.softAPIP().toString().c_str());
+}
+
+void stopWifi(const char* reason) {
+  if (!wifiOn) return;
+  webServer.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+  wifiOn = false;
+  diaryEvent("Wi-Fi and web page turned off (%s).", reason);
+}
+
+void prepareWebServer() {
+  webServer.on("/", HTTP_GET, handleRoot);
+  webServer.on("/download", HTTP_GET, handleDownload);
+  webServer.on("/shutdown", HTTP_POST, handleShutdown);
+  webServer.onNotFound(handleNotFound);
+  pinMode(WIFI_BUTTON_PIN, INPUT_PULLUP);
+}
+
+void maintainWifi() {
+  uint32_t nowMs = millis();
+
+  // A press toggles Wi-Fi. The pin must read "pressed" steadily for BUTTON_DEBOUNCE_MS.
+  bool raw = digitalRead(WIFI_BUTTON_PIN) == WIFI_BUTTON_PRESSED;
+  if (raw != buttonRaw) {
+    buttonRaw = raw;
+    buttonChangedMs = nowMs;
+  }
+  if (raw != buttonStable && nowMs - buttonChangedMs >= BUTTON_DEBOUNCE_MS) {
+    buttonStable = raw;
+    if (buttonStable) {
+      if (wifiOn) stopWifi("button pressed");
+      else startWifi("button pressed");
+    }
+  }
+
+  if (!wifiOn) return;
+  webServer.handleClient();  // a download here pauses sampling until it ends
+
+  if (wifiStopRequested) {
+    delay(300);  // let the reply reach the browser
+    stopWifi("shut-down button on the web page");
+  } else if (WIFI_AUTO_OFF_MINUTES > 0 && millis() - wifiLastActivityMs >= WIFI_AUTO_OFF_MINUTES * 60UL * 1000UL) {
+    stopWifi("no activity, to save battery");
+  }
+}
+
+#else
+
+// The RAK4631 has no Wi-Fi.
+char wifiName[1] = "";
+bool wifiIsOn() {
+  return false;
+}
+void maintainWifi() {}
+void prepareWebServer() {}
+
+#endif
+
+
+// =============================================================================
 //  Display (6 text rows, 10 px apart)
 // =============================================================================
 
@@ -1248,6 +1504,15 @@ void drawDisplay(float leafMv, const AirReading& air, const UtcTime& utc,
     snprintf(text, sizeof text, "Dry since boot");
   }
   drawRow(3, text);
+
+  // While Wi-Fi is on, rows 4 and 5 say how to connect instead
+  if (wifiIsOn()) {
+    snprintf(text, sizeof text, "SSID %s", wifiName);
+    drawRow(4, text);
+    drawRow(5, "http://192.168.4.1");
+    oled.sendBuffer();
+    return;
+  }
 
   // Row 4: time since rain was last detected (leaf rise or gauge tip)
   if (!w.everRained) {
@@ -1556,6 +1821,7 @@ void setup() {
   startAirSensor();
   startGnss();
   waitForGpsFix();
+  prepareWebServer();
   startBluetooth();
   initializeWetness(wetness, readLeafMv(), millis());
 
@@ -1583,6 +1849,7 @@ void loop() {
   maintainGpsClock();
   maintainSdCard();
   maintainBluetooth();
+  maintainWifi();
   uint32_t nowMs = millis();
   if (nowMs - lastSampleMs < SAMPLE_INTERVAL_MS) return;
   lastSampleMs = nowMs;
