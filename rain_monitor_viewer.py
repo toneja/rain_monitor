@@ -9,6 +9,7 @@ WETnnnn.CSV files) and turns them into plots and tables you can read at a glance
     python rain_monitor_viewer.py                      open the window, then File > Open
     python rain_monitor_viewer.py RAIN0003.CSV         open a log straight away
     python rain_monitor_viewer.py RAIN0003.CSV --diary RAINLOG.TXT   also open the diary
+    python rain_monitor_viewer.py RAIN0003.CSV --sampler SAMP0003.CSV   (normally found by itself)
     python rain_monitor_viewer.py RAIN0003.CSV --png out/    no window: save every plot as a PNG
 
 Needs: Python 3.9+, pandas, numpy, matplotlib (pip install pandas matplotlib).
@@ -501,6 +502,7 @@ def narrative(d, events):
 DIARY_KINDS = [
     ("hourly", "Hourly checks"),
     ("leaf", "Leaf wet/dry changes"),
+    ("sampler", "Samplers"),
     ("sensor", "Sensors"),
     ("bluetooth", "Bluetooth"),
     ("gps", "GPS and clock"),
@@ -519,6 +521,7 @@ def diary_kind(text):
     for prefix, kind in (
         ("Hourly check", "hourly"),
         ("Leaf state", "leaf"),
+        ("Samplers", "sampler"),
         ("Air sensor", "sensor"),
         ("Bluetooth", "bluetooth"),
         ("GPS", "gps"),
@@ -703,6 +706,289 @@ def diary_run_text(run, kinds, offset_h):
 
 
 # ---------------------------------------------------------------------------
+#  The sampler log (SAMPnnnn.CSV, ZEPHIRuS build): one row per sample, written next
+#  to the RAINnnnn.CSV with the same number.
+# ---------------------------------------------------------------------------
+
+SAMPLER_MIN_RAIN_MM = 2.5  # firmware default: SAMPLER_MIN_RAIN_24H_MM
+SAMPLER_STOP_TEXT = {
+    "STOP_TIME_UP": "full run time reached",
+    "STOP_RAIN": "rain started",
+    "STOP_COLD": "air too cold",
+    "STOP_NO_TEMP": "air temperature not readable",
+    "": "log ended while running",
+}
+# (column, label) for the "conditions" strip, bottom to top
+SAMPLER_CONDITIONS = [
+    ("budget_ok", "run time left"),
+    ("temp_ok", "warm enough"),
+    ("dry_long_ok", "dry long enough"),
+    ("rain24h_ok", "enough rain in 24 h"),
+    ("not_raining", "not raining"),
+    ("fan2_on", "FAN 2 RUNNING"),
+    ("fan1_on", "FAN 1 RUNNING"),
+]
+FAN_COLOR = {
+    1: GREEN,
+    2: PURPLE,
+    3: GREEN,
+}  # fan 3 = both at once: logs from before the fans took turns
+FAN_NAME = {1: "fan 1", 2: "fan 2", 3: "both fans (older log)"}
+
+
+def load_sampler(path, utc_offset_h=0.0):
+    """Read a SAMPnnnn.CSV into a DataFrame with a local-time column t."""
+    s = pd.read_csv(path, skipinitialspace=True)
+    s.columns = [c.strip() for c in s.columns]
+    if "sampler" not in s or "waiting_for" not in s:
+        raise ValueError("this does not look like a sampler log (SAMPnnnn.CSV)")
+    text_cols = ("date", "time", "event", "waiting_for", "air_sensor")
+    for c in s.columns:
+        if c not in text_cols:
+            s[c] = pd.to_numeric(s[c], errors="coerce")
+    for c in ("event", "waiting_for", "air_sensor"):
+        s[c] = s[c].fillna("").astype(str).str.strip()
+    s = s[s["sampler"].notna()].reset_index(drop=True)
+    if len(s) == 0:
+        raise ValueError("the sampler log has no rows yet")
+    # fan: 0 off, 1 or 2 = that fan. Logs from before the fans took turns have no column
+    # (both motors ran together): call that 3.
+    if "fan" not in s:
+        s["fan"] = np.where(s["sampler"] == 1, 3, 0)
+    s["fan"] = s["fan"].fillna(0).astype(int)
+    s["fan1_on"] = s["fan"].isin([1, 3]).astype(int)
+    s["fan2_on"] = s["fan"].isin([2, 3]).astype(int)
+    stamp = pd.to_datetime(
+        s["date"].astype(str) + " " + s["time"].astype(str), errors="coerce"
+    )
+    ok = stamp.notna()
+    if ok.any():
+        zero = (stamp[ok] - pd.to_timedelta(s.loc[ok, "uptime_s"], unit="s")).iloc[0]
+    else:
+        zero = pd.Timestamp("2000-01-01")
+    s["t_utc"] = zero + pd.to_timedelta(s["uptime_s"], unit="s")
+    s["t"] = s["t_utc"] + pd.to_timedelta(utc_offset_h, unit="h")
+    s["air_sensor"] = (
+        s["air_sensor"]
+        .str.upper()
+        .map({"SHT31": "SHT31", "BME680": "BME680"})
+        .fillna("none")
+    )
+    s.attrs["name"] = os.path.basename(path)
+    s.attrs["dt"] = float(np.median(np.diff(s["uptime_s"]))) if len(s) > 1 else 10.0
+    return s
+
+
+def sampler_runs(s):
+    """One row per run of the motors: start, end, minutes, why it ended, and the conditions at the start."""
+    on = s["sampler"].fillna(0).astype(int).values
+    rows, i, n = [], 0, len(s)
+    while i < n:
+        if on[i] != 1:
+            i += 1
+            continue
+        j = i
+        while j < n and on[j] == 1:
+            j += 1
+        end_row = j if j < n else n - 1
+        stop = s["event"].iloc[j] if j < n else ""
+        rows.append(
+            dict(
+                start=s["t"].iloc[i],
+                end=s["t"].iloc[end_row],
+                minutes=(s["t"].iloc[end_row] - s["t"].iloc[i]).total_seconds() / 60,
+                fan=int(s["fan"].iloc[i]),
+                ended_by=SAMPLER_STOP_TEXT.get(stop, stop or "stopped"),
+                still_running=j >= n,
+                rain24h=s["rain_24h_mm"].iloc[i],
+                temp=s["temp_c"].iloc[i],
+                air=s["air_sensor"].iloc[i],
+            )
+        )
+        i = j
+    return pd.DataFrame(
+        rows,
+        columns=[
+            "start",
+            "end",
+            "minutes",
+            "fan",
+            "ended_by",
+            "still_running",
+            "rain24h",
+            "temp",
+            "air",
+        ],
+    )
+
+
+def sampler_spans(s):
+    """(start, end, fan) of each run, in local time, for shading other plots."""
+    r = sampler_runs(s)
+    return [(a, b, f) for a, b, f in zip(r["start"], r["end"], r["fan"])]
+
+
+def looks_like_sampler_log(path):
+    """True for a SAMPnnnn.CSV (its header has the sampler and waiting_for columns)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            head = f.readline()
+    except OSError:
+        return False
+    cols = [c.strip() for c in head.split(",")]
+    return "sampler" in cols and "waiting_for" in cols and "mv" not in cols
+
+
+def sampler_path_for(csv_path):
+    """The SAMPnnnn.CSV that belongs to RAINnnnn.CSV, in the same folder, or None."""
+    m = re.match(r"^RAIN(\d{4})\.CSV$", os.path.basename(csv_path), re.IGNORECASE)
+    if not m:
+        return None
+    want = f"SAMP{m.group(1)}.CSV"
+    folder = os.path.dirname(os.path.abspath(csv_path))
+    for name in os.listdir(folder):
+        if name.upper() == want:
+            return os.path.join(folder, name)
+    return None
+
+
+def sampler_summary(s):
+    """Plain-language paragraph for the Overview."""
+    r = sampler_runs(s)
+    dt = s.attrs.get("dt", 10.0)
+    if len(r) == 0:
+        text = "The samplers did not run during this log."
+    else:
+        total = r["minutes"].sum() / 60
+        text = (
+            f"The samplers ran {len(r)} time{'s' if len(r) != 1 else ''}, {total:.1f} hours in total "
+            f"(longest {r['minutes'].max() / 60:.1f} h)."
+        )
+        per_fan = [
+            f"{FAN_NAME[f]} {g['minutes'].sum() / 60:.1f} h in {len(g)} run{'s' if len(g) != 1 else ''}"
+            for f, g in r.groupby("fan")
+        ]
+        text += " By fan: " + "; ".join(per_fan) + "."
+        ended = r["ended_by"].value_counts()
+        text += (
+            " Runs ended because: "
+            + ", ".join(f"{k} ({v})" for k, v in ended.items())
+            + "."
+        )
+    held = s[s["sampler"] == 0]["waiting_for"].value_counts()
+    held = held[held.index != "ready"]
+    if len(held):
+        parts = [f"{k} {v * dt / 3600:.1f} h" for k, v in held.head(4).items()]
+        text += (
+            " Time not running, by what was missing first: " + "; ".join(parts) + "."
+        )
+    return text
+
+
+def plot_sampler(fig, s, d=None):
+    """Samplers against the rain: rain, air temperature against the limit, and which conditions were met."""
+    fig.clear()
+    a1, a2, a3 = fig.subplots(
+        3, 1, sharex=True, gridspec_kw=dict(height_ratios=[1.5, 1.3, 2.0], hspace=0.16)
+    )
+    spans = sampler_spans(s)
+    for ax in (a1, a2, a3):
+        for a, b, f in spans:
+            ax.axvspan(a, b, color=FAN_COLOR[f], alpha=0.15, lw=0)
+
+    if d is not None and d.attrs.get("has_gauge"):
+        step = max(1, int(round(600 / d.attrs["dt"])))
+        per10 = d["tips"].groupby(np.arange(len(d)) // step).sum() * 0.1
+        tt = d["t"].iloc[::step].reset_index(drop=True)[: len(per10)]
+        a1.bar(
+            tt,
+            per10.values,
+            width=step * d.attrs["dt"] / 86400,
+            align="edge",
+            color=BLUE,
+            alpha=0.8,
+        )
+        a1.set_ylabel("mm / 10 min")
+    b1 = a1.twinx()
+    b1.plot(
+        s["t"], s["rain_24h_mm"], color=ORANGE, lw=1.6, label="rain in the last 24 h"
+    )
+    b1.axhline(SAMPLER_MIN_RAIN_MM, color=ORANGE, lw=0.8, ls=":")
+    b1.set_ylabel("last 24 h, mm", color=ORANGE)
+    b1.grid(False)
+    b1.spines["right"].set_visible(True)
+    a1.set_title(
+        f"{s.attrs['name']}  -  samplers (green: fan 1, purple: fan 2) against rain and air"
+    )
+    a1.text(
+        0.99,
+        0.5,
+        f"dotted: {SAMPLER_MIN_RAIN_MM:g} mm needed in 24 h",
+        transform=a1.transAxes,
+        ha="right",
+        va="center",
+        fontsize=8,
+        color=GRAY,
+    )
+
+    for src, color in (("SHT31", ORANGE), ("BME680", BOX_BROWN)):
+        a2.plot(
+            s["t"],
+            s["temp_c"].where(s["air_sensor"] == src),
+            color=color,
+            lw=1.1,
+            label=f"air, {src}" + (" (in the box)" if src == "BME680" else ""),
+        )
+    a2.step(
+        s["t"],
+        s["temp_limit_c"],
+        where="post",
+        color=RED,
+        lw=1,
+        ls="--",
+        label="limit to run",
+    )
+    a2.axhline(0, color=GRAY, lw=0.8)
+    a2.set_ylabel("degC")
+    a2.legend(loc="upper left", ncol=3, fontsize=8)
+
+    for k, (col, label) in enumerate(SAMPLER_CONDITIONS):
+        on = s[col].fillna(0) > 0.5
+        color = (
+            FAN_COLOR[1]
+            if col == "fan1_on"
+            else FAN_COLOR[2]
+            if col == "fan2_on"
+            else BLUE
+        )
+        a3.fill_between(
+            s["t"],
+            k + 0.1,
+            k + 0.9,
+            where=on,
+            step="post",
+            color=color,
+            alpha=0.85,
+            lw=0,
+        )
+    a3.set_yticks([k + 0.5 for k in range(len(SAMPLER_CONDITIONS))])
+    a3.set_yticklabels([c[1] for c in SAMPLER_CONDITIONS])
+    a3.set_ylim(0, len(SAMPLER_CONDITIONS))
+    a3.grid(False)
+    a3.text(
+        0.01,
+        1.02,
+        "colored = condition met (the samplers start when every blue bar is on)",
+        transform=a3.transAxes,
+        fontsize=8,
+        color=GRAY,
+        va="bottom",
+    )
+    _time_axis(a3)
+    fig.subplots_adjust(left=0.14, right=0.93, top=0.95, bottom=0.07)
+
+
+# ---------------------------------------------------------------------------
 #  Help text. Shown in the Help tab; the short captions sit at the top of each tab.
 # ---------------------------------------------------------------------------
 
@@ -714,6 +1000,8 @@ CAPTIONS = {
     "Use the toolbar under the plot to zoom and pan.",
     "Diary": "The logger's own diary (RAINLOG.TXT): one row per start-up, with what it found and what happened until the next "
     "start-up. It loads by itself when it sits in the same folder as the CSV you open. The blue row is the start-up that wrote the open log.",
+    "Sampler": "When the two fan-motor samplers (ZEPHIRuS) ran, from SAMPnnnn.CSV. Green shading marks the runs; it also "
+    "appears on the Timeline. It loads by itself when the matching SAMPnnnn.CSV is in the same folder as the RAINnnnn.CSV you open.",
     "Rain events": "Each row is one stretch of rain, made by joining rain signals that are close together. "
     "'Leaf leads gauge' is how many minutes the leaf noticed the rain before the first gauge tip "
     "(blank: the gauge never tipped). Click a row to zoom in on it.",
@@ -1037,6 +1325,46 @@ HELP = [
         ],
     ),
     (
+        "Sampler",
+        "The samplers",
+        [
+            "In the ZEPHIRuS build the logger also switches two fan-motor samplers, one at a time (together they cannot get enough "
+            "power). It starts a fan when all of these are true, and stops it when it starts to rain, when the air reaches freezing, "
+            "or after 6 hours. The fans take turns: fan 1 after the first rain, fan 2 after the next, and so on. A run that the cold "
+            "interrupts carries on later with the same fan.",
+            ("bullet", "It is not raining."),
+            ("bullet", "At least 2.5 mm of rain fell in the last 24 hours."),
+            ("bullet", "At least 2 hours have passed since the last rain signal."),
+            (
+                "bullet",
+                "The air is above freezing by the SHT31, or above 3 degC by the BME680 (it sits in a warm box, so it is given a buffer).",
+            ),
+            (
+                "term",
+                "Runs table (top)",
+                "One row per run: which fan, when it started and ended, how many minutes it ran, why it stopped, and the rain "
+                "and air at the start. 'Log ended while running' means the log stops before the run did.",
+            ),
+            (
+                "term",
+                "Plot (bottom)",
+                "Green shading is a run of fan 1, purple a run of fan 2 (logs from before the fans took turns show both). Top: rain per 10 minutes (blue bars) and the rain in the last 24 hours (orange line; "
+                "the dotted line is the 2.5 mm needed). Middle: air temperature against the limit the logger used. "
+                "Bottom: which conditions were met at each moment, and when each fan ran. A fan starts when every blue bar is on; "
+                "wherever the samplers are idle, the lowest missing bar says why.",
+            ),
+            (
+                "bullet",
+                "A short run followed by a long pause usually means rain or cold stopped it. The total run time after a rain "
+                "is capped at 6 hours, however many times it stops and restarts.",
+            ),
+            (
+                "bullet",
+                "Rows are written every 10 seconds, so a start or stop time is accurate to about that.",
+            ),
+        ],
+    ),
+    (
         "caveats",
         "Things to keep in mind",
         [
@@ -1103,10 +1431,22 @@ def plot_timeline(fig, d):
     """The main picture: leaf reading shaded by state, rain, the rain evidence, and air."""
     fig.clear()
     ratios = [3.2, 1.3, 1.3, 1.3]
+    spans = d.attrs.get("sampler_spans") or []
+    if spans:
+        ratios.append(0.45)  # a strip for the samplers
     axs = fig.subplots(
-        4, 1, sharex=True, gridspec_kw=dict(height_ratios=ratios, hspace=0.12)
+        len(ratios), 1, sharex=True, gridspec_kw=dict(height_ratios=ratios, hspace=0.12)
     )
-    a1, a2, a3, a4 = axs
+    a1, a2, a3, a4 = axs[:4]
+    if spans:
+        for ax in (a1, a2, a3, a4):
+            for a, b, f in spans:
+                ax.axvspan(a, b, color=FAN_COLOR[f], alpha=0.12, lw=0)
+        for a, b, f in spans:
+            axs[4].axvspan(a, b, color=FAN_COLOR[f], alpha=0.85, lw=0)
+        axs[4].set_yticks([])
+        axs[4].grid(False)
+        axs[4].set_ylabel("samplers", rotation=0, ha="right", va="center")
 
     for s, e, st in state_runs(d):
         a1.axvspan(s, e, color=STATE_FILL[st], lw=0)
@@ -1126,7 +1466,13 @@ def plot_timeline(fig, d):
             if (d["state"] == st).any():
                 handles.append(Patch(facecolor=c, edgecolor=GRAY, linewidth=0.6))
                 labels.append(st)
-    a1.legend(handles, labels, ncol=6, loc="upper left")
+    if spans:
+        from matplotlib.patches import Patch
+
+        for f in sorted({sp[2] for sp in spans}):
+            handles.append(Patch(facecolor=FAN_COLOR[f], alpha=0.4))
+            labels.append(FAN_NAME[f] + " running")
+    a1.legend(handles, labels, ncol=7, loc="upper left")
 
     if d.attrs["has_gauge"]:
         step = max(1, int(round(600 / d.attrs["dt"])))
@@ -1191,7 +1537,7 @@ def plot_timeline(fig, d):
         b4.spines["right"].set_visible(True)
     else:
         _note(a4, "no air data in this log")
-    _time_axis(a4)
+    _time_axis(axs[-1])
     fig.subplots_adjust(left=0.07, right=0.93, top=0.95, bottom=0.07)
 
 
@@ -1510,9 +1856,10 @@ def score_detector(d, r, hold_min):
 # ---------------------------------------------------------------------------
 
 
-def export_png(d, outdir):
+def export_png(d, outdir, sampler=None):
     os.makedirs(outdir, exist_ok=True)
     events = find_events(d)
+    d.attrs["sampler_spans"] = sampler_spans(sampler) if sampler is not None else []
     jobs = [
         ("timeline", lambda f: plot_timeline(f, d), (13, 9)),
         ("intensity", lambda f: plot_intensity(f, d), (13, 5)),
@@ -1526,6 +1873,8 @@ def export_png(d, outdir):
     ]
     if len(events):
         jobs.append(("event1", lambda f: plot_event(f, d, events, 0), (11, 6)))
+    if sampler is not None:
+        jobs.append(("sampler", lambda f: plot_sampler(f, sampler, d), (13, 8)))
     for name, fn, size in jobs:
         fig = Figure(figsize=size, dpi=110)
         fn(fig)
@@ -1538,6 +1887,8 @@ def export_png(d, outdir):
         os.path.join(outdir, os.path.splitext(d.attrs["name"])[0] + "_summary.txt"), "w"
     ) as f:
         f.write(narrative(d, events) + "\n\n" + summary_text(d, events) + "\n")
+        if sampler is not None:
+            f.write("\n" + sampler_summary(sampler) + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -1545,7 +1896,7 @@ def export_png(d, outdir):
 # ---------------------------------------------------------------------------
 
 
-def run_gui(paths, utc_offset, diary=None):
+def run_gui(paths, utc_offset, diary=None, sampler=None):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
     from tkinter import font as tkfont
@@ -1617,9 +1968,13 @@ def run_gui(paths, utc_offset, diary=None):
             self._tune_job = None
             self.diary = None
             self.diary_path = None
+            self.sampler = None
+            self.sampler_path = None
             self._build()
             if diary:
                 self.load_diary(diary)
+            if sampler:
+                self.open_sampler(sampler)
             for p in paths:
                 self.open_file(p)
             if not paths:
@@ -1824,6 +2179,45 @@ def run_gui(paths, utc_offset, diary=None):
             # Timeline
             self.timeline = PlotPane(self.tabs, self, "Timeline")
             self.tabs.add(self.timeline, text="Timeline")
+
+            # Sampler
+            self.t_sampler = ttk.Frame(self.tabs)
+            self.tabs.add(self.t_sampler, text="Sampler")
+            self.add_caption(self.t_sampler, "Sampler")
+            sbar = ttk.Frame(self.t_sampler, padding=(8, 0))
+            sbar.pack(fill="x")
+            ttk.Button(
+                sbar, text="Open sampler log...", command=self.choose_sampler
+            ).pack(side="left")
+            self.sampler_label = ttk.Label(
+                sbar,
+                text="No sampler log. Open a RAINnnnn.CSV from a ZEPHIRuS logger, or choose one.",
+            )
+            self.sampler_label.pack(side="left", padx=8)
+            scols = (
+                "#",
+                "fan",
+                "start",
+                "end",
+                "minutes",
+                "ended because",
+                "rain 24 h at start (mm)",
+                "air at start (C)",
+            )
+            self.run_table = ttk.Treeview(
+                self.t_sampler, columns=scols, show="headings", height=6
+            )
+            for c in scols:
+                self.run_table.heading(c, text=c)
+                self.run_table.column(c, width=110, anchor="e")
+            self.run_table.column("start", width=140, anchor="w")
+            self.run_table.column("end", width=140, anchor="w")
+            self.run_table.column("ended because", width=210, anchor="w")
+            self.run_table.column("#", width=40)
+            self.run_table.column("fan", width=130, anchor="w")
+            self.run_table.pack(fill="x", padx=6)
+            self.sampler_pane = PlotPane(self.t_sampler)
+            self.sampler_pane.pack(fill="both", expand=True)
 
             # Events
             self.t_events = ttk.Frame(self.tabs)
@@ -2116,6 +2510,88 @@ def run_gui(paths, utc_offset, diary=None):
                     t.insert("end", text, tag or ())
             t.config(state="disabled")
 
+        # ----- sampler log -----
+        def choose_sampler(self):
+            path = filedialog.askopenfilename(
+                title="Open a sampler log (SAMPnnnn.CSV)",
+                filetypes=[("CSV logs", "*.csv *.CSV"), ("All files", "*.*")],
+            )
+            if path:
+                self.open_sampler(path)
+
+        def open_sampler(self, path, quiet=False):
+            """Load a SAMPnnnn.CSV. Shown against the open rain log, or alone if none is open."""
+            try:
+                self.sampler = load_sampler(path, self.offset.get())
+            except Exception as exc:
+                if not quiet:
+                    messagebox.showerror(
+                        "Could not open sampler log",
+                        f"{os.path.basename(path)}\n\n{exc}",
+                    )
+                self.sampler = None
+                self.sampler_path = None
+                return False
+            self.sampler_path = path
+            self.fill_sampler()
+            if self.d is not None:
+                self.set_data(
+                    self.d
+                )  # the Overview and Timeline now mention the samplers
+            return True
+
+        def auto_sampler(self, csv_path):
+            """Look for the SAMPnnnn.CSV that goes with this RAINnnnn.CSV."""
+            path = sampler_path_for(csv_path)
+            if path:
+                self.open_sampler_quietly(path)
+            else:
+                self.sampler = None
+                self.sampler_path = None
+                self.fill_sampler()
+
+        def open_sampler_quietly(self, path):
+            try:
+                self.sampler = load_sampler(path, self.offset.get())
+                self.sampler_path = path
+            except Exception:
+                self.sampler = None
+                self.sampler_path = None
+            self.fill_sampler()
+
+        def reload_sampler(self):
+            if self.sampler_path:
+                self.open_sampler_quietly(self.sampler_path)
+
+        def fill_sampler(self):
+            for row in self.run_table.get_children():
+                self.run_table.delete(row)
+            self.dirty.add("sampler")
+            if self.sampler is None:
+                self.sampler_label.config(
+                    text="No sampler log for this file. (SAMPnnnn.CSV, same number, same folder.) Choose one if you have it."
+                )
+                return
+            runs = sampler_runs(self.sampler)
+            self.sampler_label.config(
+                text=f"{self.sampler.attrs['name']}:  {len(self.sampler):,} rows,  {len(runs)} run(s)"
+            )
+            for i, r in runs.iterrows():
+                self.run_table.insert(
+                    "",
+                    "end",
+                    values=(
+                        i + 1,
+                        FAN_NAME[r["fan"]],
+                        f"{r['start']:%Y-%m-%d %H:%M}",
+                        f"{r['end']:%Y-%m-%d %H:%M}",
+                        f"{r['minutes']:.0f}",
+                        r["ended_by"],
+                        "" if pd.isna(r["rain24h"]) else f"{r['rain24h']:.1f}",
+                        "" if pd.isna(r["temp"]) else f"{r['temp']:.1f} {r['air']}",
+                    ),
+                )
+
         # ----- loading -----
         def choose_files(self):
             files = filedialog.askopenfilenames(
@@ -2156,6 +2632,10 @@ def run_gui(paths, utc_offset, diary=None):
             return (body, 12), (mono, 11)
 
         def open_file(self, path):
+            if looks_like_sampler_log(path):
+                if self.open_sampler(path):
+                    self.tabs.select(self.t_sampler)
+                return
             try:
                 d = load_log(path, self.offset.get())
             except Exception as exc:  # a bad file should not end the app
@@ -2167,6 +2647,7 @@ def run_gui(paths, utc_offset, diary=None):
             self.logs[name] = path
             self.picker["values"] = list(self.logs)
             self.picker.set(name)
+            self.auto_sampler(path)
             self.set_data(d)
             self.auto_diary(path)
             self.tabs.select(self.t_over)  # a newly opened log starts on the Overview
@@ -2178,7 +2659,9 @@ def run_gui(paths, utc_offset, diary=None):
             name = self.picker.get()
             if name in self.logs:
                 try:
-                    self.set_data(load_log(self.logs[name], self.offset.get()))
+                    d = load_log(self.logs[name], self.offset.get())
+                    self.reload_sampler()
+                    self.set_data(d)
                 except Exception as exc:
                     messagebox.showerror("Could not open log", str(exc))
 
@@ -2190,6 +2673,12 @@ def run_gui(paths, utc_offset, diary=None):
             self.text.insert("end", narrative(d, self.events) + "\n\n")
             self.text.insert("end", "THE DETAILS\n", "head")
             self.text.insert("end", summary_text(d, self.events), "mono")
+            d.attrs["sampler_spans"] = (
+                sampler_spans(self.sampler) if self.sampler is not None else []
+            )
+            if self.sampler is not None:
+                self.text.insert("end", "\n\nSAMPLERS\n", "head")
+                self.text.insert("end", sampler_summary(self.sampler) + "\n")
             for row in self.day_tree.get_children():
                 self.day_tree.delete(row)
             for _, r in daily_table(d).iterrows():
@@ -2206,7 +2695,7 @@ def run_gui(paths, utc_offset, diary=None):
                         "" if pd.isna(r["dd"]) else f"{r['dd']:.2f}",
                     ),
                 )
-            self.dirty = {"timeline", "intensity", "barcode", "temp", "tune"}
+            self.dirty = {"timeline", "intensity", "barcode", "temp", "tune", "sampler"}
             self.status.config(
                 text=f"{d.attrs['name']}:  {len(d):,} rows,  {d['t'].iloc[0]:%Y-%m-%d %H:%M} to "
                 f"{d['t'].iloc[-1]:%Y-%m-%d %H:%M}   (local offset UTC{self.offset.get():+g})"
@@ -2288,9 +2777,15 @@ def run_gui(paths, utc_offset, diary=None):
 
         # ----- drawing only what you can see -----
         def draw_visible(self):
+            current = self.tabs.nametowidget(self.tabs.select())
+            if current is self.t_sampler:
+                if "sampler" in self.dirty and self.sampler is not None:
+                    plot_sampler(self.sampler_pane.fig, self.sampler, self.d)
+                    self.sampler_pane.redraw()
+                    self.dirty.discard("sampler")
+                return
             if self.d is None:
                 return
-            current = self.tabs.nametowidget(self.tabs.select())
             jobs = {
                 self.timeline: ("timeline", plot_timeline),
                 self.intensity: ("intensity", plot_intensity),
@@ -2319,6 +2814,11 @@ def main():
         "--diary", metavar="FILE", help="open this diary (RAINLOG.TXT) as well"
     )
     ap.add_argument(
+        "--sampler",
+        metavar="FILE",
+        help="open this sampler log (SAMPnnnn.CSV). Normally found by itself next to the RAINnnnn.CSV",
+    )
+    ap.add_argument(
         "--utc-offset",
         type=float,
         default=None,
@@ -2331,10 +2831,18 @@ def main():
     if a.png:
         if not a.files:
             ap.error("--png needs at least one log file")
+        samp = load_sampler(a.sampler, offset) if a.sampler else None
         for f in a.files:
-            export_png(load_log(f, offset), a.png)
+            sp = sampler_path_for(f)
+            export_png(
+                load_log(f, offset),
+                a.png,
+                samp
+                if samp is not None
+                else (load_sampler(sp, offset) if sp else None),
+            )
     else:
-        run_gui(a.files, offset, a.diary)
+        run_gui(a.files, offset, a.diary, a.sampler)
 
 
 if __name__ == "__main__":

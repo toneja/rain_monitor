@@ -1,6 +1,6 @@
 /*
-  Rain monitor
-  ------------
+  Rain monitor / ZEPHIRuS sampler
+  -------------------------------
   Detects and measures rainfall and tracks leaf wetness, to record the
   conditions that favor fungal disease spread in a vineyard. Rain comes from two
   sources that back each other up: a tipping bucket gauge (millimeters, but only
@@ -9,6 +9,15 @@
   OLED, and summarized to Bluetooth peripherals.
 
   (Formerly the "leaf wetness logger", versions 1-10. Old versions are in archive/.)
+
+  Two builds, chosen by ZEPHIRUS_SAMPLER near the top of the sketch:
+    1 (default)  ZEPHIRuS sampler. Two fan-motor samplers, switched by a MOSFET board on
+                 WB_IO4 (fan 1) and WB_IO5 (fan 2), run ONE AT A TIME (they cannot both get
+                 enough power), taking turns after each rain. A fan runs for up to 6 hours
+                 when it has been dry for two hours and the air is above freezing. Conditions and run times are logged to
+                 SAMPnnnn.CSV. Bluetooth is not compiled in.
+    0            Rain monitor with the Bluetooth broadcast described below. No sampler.
+  The sampler and Bluetooth code both stay in the sketch; the flag chooses which is built.
 
   Hardware : RAK4631 core (nRF52840) or RAK3312 core (ESP32-S3), PHYTOS31 leaf wetness sensor read through an
              Adafruit ADS1115 16-bit ADC (product 1085), Adafruit SHT31-D air
@@ -33,6 +42,11 @@
               I2C bus (SHT31 address 0x44 with ADR left unconnected)
     TR-525M   one reed switch lead -> WB_IO3,  the other -> GND  (polarity does not matter)
     RAK15002  card-detect switch on WB_IO6 (low when a card is inserted); no extra wiring
+    Samplers  (ZEPHIRUS_SAMPLER 1) 4-way MOSFET switch: channel 1 input -> WB_IO4,
+              channel 2 input -> WB_IO5, GND shared. A fan motor on each channel,
+              powered from the battery, not from the WisBlock. A pin is driven
+              HIGH to run its motor (see SAMPLER_ON_LEVEL); never both at once; fit a pull-down resistor on
+              each input so the motors stay off while the core is resetting.
 
   How rain and wetness are judged (two separate questions, both answered every 10 s):
 
@@ -66,7 +80,7 @@
   sends one CSV row to the SD card (and Serial when DEBUG is 1), and updates
   the OLED.
 
-  Bluetooth: the logger is a BLE central. It scans for devices that offer the
+  Bluetooth (ZEPHIRUS_SAMPLER 0 only): the logger is a BLE central. It scans for devices that offer the
   Nordic UART service, connects to up to MAX_PERIPHERALS of them, and after every
   sample sends each one a single line:
 
@@ -122,22 +136,48 @@
 
 
 // =============================================================================
+//  Build flags
+// =============================================================================
+
+// 1: ZEPHIRuS sampler build. The sampler code is built and Bluetooth is NOT.
+// 0: Rain monitor build. Bluetooth broadcast is built and the sampler is NOT.
+#define ZEPHIRUS_SAMPLER 1
+
+#define USE_BLUETOOTH (!ZEPHIRUS_SAMPLER)
+
+// 1: use Serial (status messages and every CSV row, 115200 baud).
+// 0: Serial is never started or used at all.
+#define DEBUG 1
+
+
+// =============================================================================
 //  BOARD DIFFERENCES: RAK4631 (nRF52840) and RAK3312 (ESP32-S3)
 // =============================================================================
 
 #if defined(ARDUINO_ARCH_ESP32)
 #define BOARD_RAK3312 1
+#if USE_BLUETOOTH
 #include <NimBLEDevice.h>
+#endif
 #include <WiFi.h>
 #include <WebServer.h>
 
 // WisBlock IO pins. The board package normally defines these; the values are
 // the ESP32-S3 GPIOs from the RAK3312 datasheet, used only if it does not.
+#ifndef WB_IO1
+#define WB_IO1 21
+#endif
 #ifndef WB_IO2
 #define WB_IO2 14  // also enables the 3V3_S rail
 #endif
 #ifndef WB_IO3
 #define WB_IO3 41
+#endif
+#ifndef WB_IO4
+#define WB_IO4 42  // sampler motor 1 (ZEPHIRuS build)
+#endif
+#ifndef WB_IO5
+#define WB_IO5 38  // sampler motor 2 (ZEPHIRuS build)
 #endif
 #ifndef WB_IO6
 #define WB_IO6 39
@@ -146,10 +186,10 @@
 // The user button on the RAK19001 base board (the WB_SW1 pin) switches Wi-Fi and
 // the web server on and off. RAK documents SW1 only for the RAK4631 and RAK11200
 // cores, so if the RAK3312 board package does not define WB_SW1, the sketch falls
-// back to WB_IO5 (GPIO 38): wire a push button between WB_IO5 and GND, or change
-// the pin below.
+// back to WB_IO1 (GPIO 21): wire a push button between WB_IO1 and GND, or change
+// the pin below. (WB_IO4 and WB_IO5 are the sampler motors in the ZEPHIRuS build.)
 #ifndef WB_SW1
-#define WB_SW1 38
+#define WB_SW1 WB_IO1
 #endif
 
 const int WIFI_BUTTON_PIN = WB_SW1;
@@ -168,7 +208,9 @@ const int SD_SPI_MOSI = 11;
 const uint32_t CPU_MHZ = 80;       // lower than the 240 default: saves power, BLE still works
 #else
 #define BOARD_RAK4631 1
+#if USE_BLUETOOTH
 #include <bluefruit.h>
+#endif
 
 #define LOG_OPEN_MODE FILE_WRITE  // on the nRF52, FILE_WRITE appends
 #endif
@@ -177,14 +219,6 @@ const uint32_t CPU_MHZ = 80;       // lower than the 240 default: saves power, B
 #define IRAM_ATTR  // only the ESP32 needs interrupt handlers in RAM
 #endif
 
-
-// =============================================================================
-//  Debug switch
-// =============================================================================
-
-// 1: use Serial (status messages and every CSV row, 115200 baud).
-// 0: Serial is never started or used at all.
-#define DEBUG 1
 
 #if DEBUG
 #define DEBUG_PRINT(x) Serial.print(x)
@@ -210,12 +244,29 @@ const char* LOG_FILE_PATTERN = "/RAIN%04d.CSV";  // the ESP32 needs the leading 
 const int MAX_LOG_FILES = 9999;
 const char* NOTES_FILE = "/RAINLOG.TXT";   // the diary: one file for all boots
 const uint32_t NOTES_STATUS_MINUTES = 60;  // how often a status note is added to the diary
+#if ZEPHIRUS_SAMPLER
+const char* FIRMWARE_NAME = "ZEPHIRuS sampler";
+#else
 const char* FIRMWARE_NAME = "Rain Monitor";
+#endif
 const int MAX_PERIPHERALS = 4;               // BLE devices the logger will stay connected to
 const int RAIN_GAUGE_PIN = WB_IO3;           // TR-525M reed switch to GND
 const int SD_DETECT_PIN = WB_IO6;            // RAK15002 card-detect switch: LOW = card inserted
 const uint32_t SD_DETECT_DEBOUNCE_MS = 500;  // card-detect must hold steady this long to count
 const uint32_t SD_RETRY_MS = 5000;           // between attempts to start logging on a present card
+
+// ---- ZEPHIRuS sampler (ZEPHIRUS_SAMPLER 1) ----
+#if ZEPHIRUS_SAMPLER
+const int SAMPLER_PIN_COUNT = 2;
+const int SAMPLER_PINS[SAMPLER_PIN_COUNT] = { WB_IO4, WB_IO5 };  // MOSFET inputs: fan 1 on WB_IO4, fan 2 on WB_IO5. Only one runs at a time
+const int SAMPLER_ON_LEVEL = HIGH;                               // the level that switches a motor on
+const float SAMPLER_MIN_RAIN_24H_MM = 2.5f;                      // start only if at least this much rain fell in the last 24 hours...
+const uint32_t SAMPLER_MIN_DRY_MINUTES = 120;                    // ...and it has not rained for this long
+const uint32_t SAMPLER_MAX_RUN_MINUTES = 360;                    // run at most this long (refilled by the next rain)
+const float SAMPLER_FREEZING_C = 0.0f;                           // stop at or below this (SHT31 reading)
+const float SAMPLER_BME_BUFFER_C = 3.0f;                         // added to the limit when only the BME680 (inside the box) is available
+const float SAMPLER_WARM_MARGIN_C = 0.5f;                        // more than the limit is needed to START, so the motors do not chatter
+#endif
 
 // ---- Timing ----
 const uint32_t SAMPLE_INTERVAL_MS = 10000;  // one reading (and one CSV row) per sample
@@ -330,6 +381,42 @@ struct DegreeDays {
   bool started;
 };
 
+#if ZEPHIRUS_SAMPLER
+enum SamplerStop { STOP_NONE,
+                   STOP_TIME_UP,
+                   STOP_RAIN,
+                   STOP_COLD,
+                   STOP_NO_TEMP };
+
+// What the sampler decision was based on at the latest sample.
+struct SamplerConditions {
+  bool notRaining = false;
+  bool enoughRain = false;     // 24 h rain total is high enough
+  bool dryLongEnough = false;  // long enough since the last rain signal
+  bool warmEnough = false;     // above the temperature limit
+  bool budgetLeft = false;     // run time not used up
+  float rain24hMm = 0;
+  long sinceRainS = -1;  // -1: no rain seen since power-on
+  float tempC = NAN;
+  float tempLimitC = 0;
+};
+
+struct SamplerState {
+  bool running = false;
+  bool everRan = false;
+  uint32_t runStartMs = 0;
+  int fan = 0;                           // the fan running now, or the one that ran last: 0 (none yet), 1 or 2
+  uint32_t fanRunMs[2] = { 0, 0 };       // completed run time of fan 1 and fan 2 since power-on
+  uint32_t fanLastStopMs[2] = { 0, 0 };  // when each fan last stopped (0: not yet)
+  uint32_t budgetUsedMs = 0;             // run time since the last rain signal
+  uint32_t totalRunMs = 0;               // completed runs since power-on
+  int runs = 0;
+  uint32_t lastRunMs = 0;
+  uint32_t lastStopMs = 0;
+  SamplerStop lastStop = STOP_NONE;
+};
+#endif
+
 // All values in seconds, ready for logging and display.
 struct Durations {
   uint32_t wetFor;     // 0 when dry
@@ -375,6 +462,10 @@ uint32_t lastDiaryStatusMs = 0;
 // Defined in the diary section further down.
 void diaryEvent(const char* format, ...);
 void diaryCardReady();
+void drawRow(int row, const char* text);
+#if ZEPHIRUS_SAMPLER
+void samplerStatusText(char* out, size_t outSize, uint32_t nowMs);
+#endif
 void describePosition(char* out, size_t outSize);
 bool gnssReady = false;
 bool clockIsSet = false;  // true once the GPS has set the internal clock
@@ -750,8 +841,20 @@ long secondsSinceLastRain(const LeafWetness& w, uint32_t nowMs) {
 //   maintainBluetooth()           called every loop
 //   connectedPeripheralCount()    how many peripherals are connected
 //   broadcastToPeripherals(msg)   send one line to each of them
+//
+// In the ZEPHIRuS sampler build (ZEPHIRUS_SAMPLER 1) none of this is built: the four
+// functions are empty and no Bluetooth library is needed.
 
-#if defined(BOARD_RAK3312)
+#if !USE_BLUETOOTH
+
+int connectedPeripheralCount() {
+  return 0;
+}
+void maintainBluetooth() {}
+void broadcastToPeripherals(const char*) {}
+void startBluetooth() {}
+
+#elif defined(BOARD_RAK3312)
 
 // ---- RAK3312: NimBLE-Arduino 2.x ----
 // Unlike the nRF52 stack, NimBLE connects from our own code, not from inside the
@@ -986,12 +1089,16 @@ void formatBroadcast(char* out, size_t outSize, const LeafWetness& w,
 // Sends the line to every peripheral that is connected and has the UART service.
 
 // Opens and closes the file on every write so a power cut can't corrupt it.
-bool appendToLogFile(const char* line) {
-  File file = SD.open(logFileName, LOG_OPEN_MODE);  // opens for appending
+bool appendToFile(const char* name, const char* line) {
+  File file = SD.open(name, LOG_OPEN_MODE);  // opens for appending
   if (!file) return false;
   file.println(line);
   file.close();
   return true;
+}
+
+bool appendToLogFile(const char* line) {
+  return appendToFile(logFileName, line);
 }
 
 void logLine(const char* line) {
@@ -1020,7 +1127,7 @@ void formatReadableTime(const UtcTime& t, char* out, size_t outSize) {
 // Adds one line to the diary (and echoes it on Serial in debug builds).
 // Does nothing to the file while there is no card.
 void diaryLine(const char* format, ...) {
-  char line[300];
+  char line[420];
   va_list args;
   va_start(args, format);
   vsnprintf(line, sizeof line, format, args);
@@ -1038,7 +1145,7 @@ void diaryLine(const char* format, ...) {
 
 // A diary line that starts with the time: "[2026-12-01 08:12:44 UTC] ..."
 void diaryEvent(const char* format, ...) {
-  char message[240];
+  char message[360];
   va_list args;
   va_start(args, format);
   vsnprintf(message, sizeof message, format, args);
@@ -1168,13 +1275,35 @@ void writeStartupBlock() {
   diaryLine("    GPS                : working");
   diaryLine("    Display            : %s", oledPresent ? "detected" : "NOT detected");
   diaryLine("    Memory card        : working");
+#if USE_BLUETOOTH
   diaryLine("    Bluetooth          : %s", bluetoothStarted ? "scanning for receivers" : "FAILED to start");
+#else
+  diaryLine("    Bluetooth          : not included in this build (ZEPHIRuS sampler)");
+#endif
+#if ZEPHIRUS_SAMPLER
+  diaryLine("    Samplers           : 2 fan motors, switched off (fan 1 on pin %d, fan 2 on pin %d).", SAMPLER_PINS[0], SAMPLER_PINS[1]);
+  diaryLine("                         Only one fan runs at a time; they take turns, one per rain.");
+#endif
   diaryLine("  Settings:");
 #if defined(BOARD_RAK3312)
   diaryLine("    Wi-Fi / web page   : off at start-up; the user button turns it on (it switches itself off");
   diaryLine("                         after %lu minutes without use).", (unsigned long)WIFI_AUTO_OFF_MINUTES);
+#if USE_BLUETOOTH
   diaryLine("    Bluetooth scanning : for the first %lu minutes after start-up only, to save battery.",
             (unsigned long)BLE_SCAN_MINUTES);
+#endif
+#endif
+#if ZEPHIRUS_SAMPLER
+  diaryLine("    Samplers start     : (the next fan in turn) when it is not raining, at least %.1f mm of rain fell in the last 24 hours,",
+            SAMPLER_MIN_RAIN_24H_MM);
+  diaryLine("                         at least %lu minutes have passed since the last rain, and the air is above",
+            (unsigned long)SAMPLER_MIN_DRY_MINUTES);
+  diaryLine("                         freezing (%.1f C by the BME680 in the box, which reads warm).",
+            SAMPLER_FREEZING_C + SAMPLER_BME_BUFFER_C);
+  diaryLine("    Samplers stop      : after %lu minutes of running, if it starts to rain, or if the air",
+            (unsigned long)SAMPLER_MAX_RUN_MINUTES);
+  diaryLine("                         temperature reaches freezing or cannot be read.");
+  diaryLine("    Sampler log        : SAMPnnnn.CSV, with the same number as the RAIN file");
 #endif
   diaryLine("    Rain counts as \"active\" for %lu minutes after the last rain signal.",
             (unsigned long)(RAIN_HOLD_MS / 60000));
@@ -1215,15 +1344,17 @@ void updateDiary(float leafMv, const AirReading& air, uint32_t nowMs) {
     lastLoggedState = wetness.state;
   }
 
+#if USE_BLUETOOTH
   int peripherals = connectedPeripheralCount();
   if (peripherals != lastLoggedPeripherals) {
     diaryEvent("Bluetooth receivers connected: %d (was %d).", peripherals, lastLoggedPeripherals);
     lastLoggedPeripherals = peripherals;
   }
+#endif
 
   if (nowMs - lastDiaryStatusMs >= NOTES_STATUS_MINUTES * 60UL * 1000UL) {
     lastDiaryStatusMs = nowMs;
-    char since[16], running[16], airText[120], lastRain[40];
+    char since[16], running[16], airText[120], lastRain[40], extra[140];
     formatDuration(nowMs / 1000, running, sizeof running);
     if (wetness.everRained) {
       formatDuration(secondsSinceLastRain(wetness, nowMs), since, sizeof since);
@@ -1233,10 +1364,15 @@ void updateDiary(float leafMv, const AirReading& air, uint32_t nowMs) {
     }
     if (air.valid) snprintf(airText, sizeof airText, "air %.1f C, %.0f %% (%s)", air.temperatureC, air.humidityPercent, airSourceName(air.source));
     else snprintf(airText, sizeof airText, "no air reading");
+#if ZEPHIRUS_SAMPLER
+    samplerStatusText(extra, sizeof extra, nowMs);
+#else
+    snprintf(extra, sizeof extra, "receivers connected %d", connectedPeripheralCount());
+#endif
     diaryEvent("Hourly check: leaf %s (%.0f mV); %s; rain in last 24 h %.1f mm; last rain: %s; "
-               "receivers connected %d; running for %s.",
+               "%s; running for %s.",
                stateName(wetness.state), leafMv, airText, rainLast24hMm(rainHistory), lastRain,
-               peripherals, running);
+               extra, running);
   }
 }
 
@@ -1451,6 +1587,297 @@ void prepareWebServer() {}
 
 
 // =============================================================================
+//  ZEPHIRuS sampler (two fan-motor samplers on a MOSFET switch)
+// =============================================================================
+//
+// The rest of the sketch only uses these (all do nothing in the Bluetooth build):
+//   initSamplerPins()          first thing at start-up: both motors off
+//   updateSampler(air, nowMs)  every sample: start or stop the motors, returns the event
+//   startSamplerLog()          start the SAMPnnnn.CSV file that goes with the RAINnnnn.CSV
+//   logSamplerRow(...)         one row per sample
+//   drawSamplerRow(...)        the OLED indicator
+//   samplerStatusText(...)     one sentence for the diary
+//
+// Only ONE fan runs at a time. The first sampling after power-on uses fan 1; after
+// each rain the other fan takes its turn. A run that the cold interrupts and that
+// continues later (same rain, run time left in the budget) keeps its fan.
+//
+// The motor(s) start when ALL of these are true:
+//   - it is not raining
+//   - at least SAMPLER_MIN_RAIN_24H_MM of rain fell in the last 24 hours
+//   - at least SAMPLER_MIN_DRY_MINUTES have passed since the last rain signal
+//   - the air is above freezing (SHT31), or above SAMPLER_BME_BUFFER_C (BME680,
+//     which sits inside the warm box); SAMPLER_WARM_MARGIN_C more is needed to
+//     start than to keep running, so the motors do not chatter around freezing
+//   - the run time allowed since the last rain has not been used up
+// They stop when it starts to rain, when the temperature falls to the limit
+// (or cannot be read), or after SAMPLER_MAX_RUN_MINUTES of running.
+// Run time is counted against a budget that is refilled by the next rain, so a run
+// that is cut short by the cold can continue later, and a finished run is not
+// repeated until it has rained again.
+
+#if ZEPHIRUS_SAMPLER
+
+SamplerState sampler;
+SamplerConditions samplerConditions;  // from the latest sample, for the display
+
+// fan 0 = all off, 1 or 2 = only that fan on. The other is always switched off FIRST,
+// so the two are never on at the same time, not even for an instant.
+void switchFan(int fan) {
+  for (int i = 0; i < SAMPLER_PIN_COUNT; i++) {
+    if (i != fan - 1) digitalWrite(SAMPLER_PINS[i], !SAMPLER_ON_LEVEL);
+  }
+  if (fan >= 1 && fan <= SAMPLER_PIN_COUNT) digitalWrite(SAMPLER_PINS[fan - 1], SAMPLER_ON_LEVEL);
+}
+
+// Called first in setup(): the motors are off before anything slow (like the GPS wait) happens.
+void initSamplerPins() {
+  for (int i = 0; i < SAMPLER_PIN_COUNT; i++) {
+    digitalWrite(SAMPLER_PINS[i], !SAMPLER_ON_LEVEL);  // set the level first so the pin never pulses
+    pinMode(SAMPLER_PINS[i], OUTPUT);
+  }
+}
+
+uint32_t samplerRunMs(uint32_t nowMs) {
+  return sampler.running ? nowMs - sampler.runStartMs : 0;
+}
+
+const char* samplerStopName(SamplerStop why) {
+  switch (why) {
+    case STOP_TIME_UP: return "STOP_TIME_UP";
+    case STOP_RAIN: return "STOP_RAIN";
+    case STOP_COLD: return "STOP_COLD";
+    case STOP_NO_TEMP: return "STOP_NO_TEMP";
+    default: return "";
+  }
+}
+
+const char* samplerStopMeaning(SamplerStop why) {
+  switch (why) {
+    case STOP_TIME_UP: return "the full run time was reached";
+    case STOP_RAIN: return "it started to rain";
+    case STOP_COLD: return "the air got too cold (freezing risk)";
+    case STOP_NO_TEMP: return "the air temperature could not be read";
+    default: return "unknown";
+  }
+}
+
+// What the monitor is looking at right now. Pure function of the current readings.
+SamplerConditions evaluateSampler(const AirReading& air, uint32_t nowMs) {
+  SamplerConditions c;
+  c.rain24hMm = rainLast24hMm(rainHistory);
+  c.sinceRainS = secondsSinceLastRain(wetness, nowMs);
+  c.tempC = air.valid ? air.temperatureC : NAN;
+
+  bool rainingNow = wetness.state == STATE_RAIN || wetness.rainSignal != 0;
+  c.notRaining = !rainingNow;
+  c.enoughRain = c.rain24hMm >= SAMPLER_MIN_RAIN_24H_MM - 0.001f;
+  c.dryLongEnough = c.sinceRainS < 0 || (uint32_t)c.sinceRainS >= SAMPLER_MIN_DRY_MINUTES * 60UL;
+
+  // The BME680 is inside the enclosure and reads warmer than the air, so it must show more.
+  float limit = SAMPLER_FREEZING_C + (air.source == AIR_BME680 ? SAMPLER_BME_BUFFER_C : 0.0f);
+  if (!sampler.running) limit += SAMPLER_WARM_MARGIN_C;
+  c.tempLimitC = limit;
+  c.warmEnough = air.valid && air.temperatureC > limit;
+
+  uint32_t usedMs = sampler.budgetUsedMs + samplerRunMs(nowMs);
+  c.budgetLeft = usedMs < SAMPLER_MAX_RUN_MINUTES * 60000UL;
+  return c;
+}
+
+// The first thing that is not as the samplers need it, in a few words (also written to the CSV).
+const char* samplerWaitingFor(const SamplerConditions& c) {
+  if (!c.notRaining) return "raining";
+  if (!c.enoughRain) return "low 24h rain";
+  if (!c.dryLongEnough) return "rain too recent";
+  if (c.tempC != c.tempC) return "no air temp";
+  if (!c.warmEnough) return "too cold";
+  if (!c.budgetLeft) return "run limit used";
+  return "ready";
+}
+
+// Which fan the next start will use: the other one after a rain, the same one when
+// carrying on an interrupted run.
+int nextFan() {
+  if (sampler.fan == 0) return 1;
+  if (sampler.budgetUsedMs > 0) return sampler.fan;
+  return sampler.fan == 1 ? 2 : 1;
+}
+
+void startRun(const SamplerConditions& c, const AirReading& air, uint32_t nowMs) {
+  sampler.fan = nextFan();
+  sampler.running = true;
+  sampler.runStartMs = nowMs;
+  sampler.runs++;
+  switchFan(sampler.fan);
+
+  char since[16], longest[16];
+  if (c.sinceRainS >= 0) formatDuration((uint32_t)c.sinceRainS, since, sizeof since);
+  else snprintf(since, sizeof since, "never seen");
+  formatDuration(SAMPLER_MAX_RUN_MINUTES * 60UL, longest, sizeof longest);
+  diaryEvent("Sampler fan %d STARTED (run %d). Not raining; %.1f mm of rain in the last 24 hours (needs %.1f); "
+             "last rain %s ago (needs %lu min); air %.1f C by the %s (must be above %.1f C). It runs for up to %s (the other fan is off).",
+             sampler.fan, sampler.runs, c.rain24hMm, SAMPLER_MIN_RAIN_24H_MM, since,
+             (unsigned long)SAMPLER_MIN_DRY_MINUTES, c.tempC,
+             air.source == AIR_SHT31 ? "SHT31" : "BME680", c.tempLimitC, longest);
+}
+
+void endRun(SamplerStop why, uint32_t nowMs) {
+  uint32_t ranMs = nowMs - sampler.runStartMs;
+  switchFan(0);
+  sampler.running = false;
+  sampler.everRan = true;
+  sampler.budgetUsedMs += ranMs;
+  sampler.totalRunMs += ranMs;
+  sampler.fanRunMs[sampler.fan - 1] += ranMs;
+  sampler.fanLastStopMs[sampler.fan - 1] = nowMs;
+  sampler.lastRunMs = ranMs;
+  sampler.lastStopMs = nowMs;
+  sampler.lastStop = why;
+
+  char ran[16], total[16], f1[16], f2[16];
+  formatDuration(ranMs / 1000, ran, sizeof ran);
+  formatDuration(sampler.totalRunMs / 1000, total, sizeof total);
+  formatDuration(sampler.fanRunMs[0] / 1000, f1, sizeof f1);
+  formatDuration(sampler.fanRunMs[1] / 1000, f2, sizeof f2);
+  diaryEvent("Sampler fan %d STOPPED after %s because %s. Run time since start-up: %s in %d run(s) (fan 1: %s, fan 2: %s).",
+             sampler.fan, ran, samplerStopMeaning(why), total, sampler.runs, f1, f2);
+}
+
+// Runs once per sample, after the rain logic. Returns "START", a STOP_ name, or "".
+const char* updateSampler(const AirReading& air, uint32_t nowMs) {
+  SamplerConditions c = evaluateSampler(air, nowMs);
+  const char* event = "";
+
+  if (sampler.running) {
+    SamplerStop why = STOP_NONE;
+    if (!c.notRaining) why = STOP_RAIN;
+    else if (!air.valid) why = STOP_NO_TEMP;
+    else if (!c.warmEnough) why = STOP_COLD;
+    else if (!c.budgetLeft) why = STOP_TIME_UP;
+    if (why != STOP_NONE) {
+      endRun(why, nowMs);
+      event = samplerStopName(why);
+    }
+  } else if (c.notRaining && c.enoughRain && c.dryLongEnough && c.warmEnough && c.budgetLeft) {
+    startRun(c, air, nowMs);
+    event = "START";
+  }
+
+  if (wetness.rainSignal != 0) sampler.budgetUsedMs = 0;  // new rain: a full run is allowed again
+  samplerConditions = c;
+  return event;
+}
+
+bool samplerRunning() {
+  return sampler.running;
+}
+
+// ---- SAMPnnnn.CSV: one row per sample, next to RAINnnnn.CSV with the same number ----
+
+const char* SAMPLER_CSV_HEADER =
+  "date,time,uptime_s,sampler,fan,event,waiting_for,not_raining,rain24h_ok,dry_long_ok,temp_ok,budget_ok,"
+  "rain_24h_mm,since_rain_s,temp_c,temp_limit_c,air_sensor,run_s,budget_used_s,total_run_s,fan1_run_s,fan2_run_s,runs";
+
+char samplerLogName[16] = "";
+
+void startSamplerLog() {
+  // "/RAIN0012.CSV" -> "/SAMP0012.CSV"
+  snprintf(samplerLogName, sizeof samplerLogName, "/SAMP%s", logFileName + 5);
+  if (!SD.exists(samplerLogName)) appendToFile(samplerLogName, SAMPLER_CSV_HEADER);
+  DEBUG_PRINT("# Sampler log ");
+  DEBUG_PRINTLN(samplerLogName);
+}
+
+void logSamplerRow(uint32_t nowMs, const UtcTime& utc, const AirReading& air, const char* event) {
+  const SamplerConditions& c = samplerConditions;
+  char timestamp[24], row[280];
+  formatTimestamp(utc, timestamp, sizeof timestamp);
+  unsigned long runS = samplerRunMs(nowMs) / 1000;
+  unsigned long budgetS = (sampler.budgetUsedMs + samplerRunMs(nowMs)) / 1000;
+  unsigned long totalS = (sampler.totalRunMs + samplerRunMs(nowMs)) / 1000;
+  unsigned long fan1S = (sampler.fanRunMs[0] + (sampler.running && sampler.fan == 1 ? samplerRunMs(nowMs) : 0)) / 1000;
+  unsigned long fan2S = (sampler.fanRunMs[1] + (sampler.running && sampler.fan == 2 ? samplerRunMs(nowMs) : 0)) / 1000;
+
+  snprintf(row, sizeof row, "%s,%lu,%d,%d,%s,%s,%d,%d,%d,%d,%d,%.1f,%ld,%.1f,%.1f,%s,%lu,%lu,%lu,%lu,%lu,%d",
+           timestamp, (unsigned long)(nowMs / 1000), sampler.running ? 1 : 0, sampler.running ? sampler.fan : 0, event,
+           sampler.running ? "running" : samplerWaitingFor(c),
+           c.notRaining, c.enoughRain, c.dryLongEnough, c.warmEnough, c.budgetLeft,
+           c.rain24hMm, c.sinceRainS, c.tempC, c.tempLimitC, airSourceName(air.source),
+           runS, budgetS, totalS, fan1S, fan2S, sampler.runs);
+
+  DEBUG_PRINT("# sampler: ");
+  DEBUG_PRINTLN(row);
+  if (sdCardReady && samplerLogName[0] != '\0' && !appendToFile(samplerLogName, row)) {
+    sdCardReady = false;
+    DEBUG_PRINTLN("# SD write failed");
+  }
+}
+
+// One sentence for the hourly diary note.
+void samplerStatusText(char* out, size_t outSize, uint32_t nowMs) {
+  char a[16], b[16], c[16];
+  if (sampler.running) {
+    formatDuration(samplerRunMs(nowMs) / 1000, a, sizeof a);
+    formatDuration(SAMPLER_MAX_RUN_MINUTES * 60UL, b, sizeof b);
+    snprintf(out, outSize, "sampler fan %d RUNNING for %s (limit %s)", sampler.fan, a, b);
+  } else if (sampler.everRan) {
+    formatDuration(sampler.lastRunMs / 1000, a, sizeof a);
+    formatDuration((nowMs - sampler.lastStopMs) / 1000, b, sizeof b);
+    formatDuration(sampler.totalRunMs / 1000, c, sizeof c);
+    snprintf(out, outSize, "samplers off (last run: fan %d for %s, ended %s ago; %d run(s), %s in total; next fan %d; waiting: %s)",
+             sampler.fan, a, b, sampler.runs, c, nextFan(), samplerWaitingFor(samplerConditions));
+  } else {
+    snprintf(out, outSize, "samplers off, no run yet (next fan 1; waiting: %s)", samplerWaitingFor(samplerConditions));
+  }
+}
+
+// OLED row 3. While running it counts up ("SAMP F2 1h 12m /6h", F2 = fan 2); otherwise it
+// rotates (one step per sample) through why it is waiting, which fan ran last and for
+// how long, how long ago it ended, and which fan is next.
+void drawSamplerRow(int row, uint32_t nowMs) {
+  char text[40], a[12], b[12];
+  if (sampler.running) {
+    formatDuration(samplerRunMs(nowMs) / 1000, a, sizeof a);
+    // The display is 21 characters wide, so the limit is shown as "6h" (or "90m").
+    if (SAMPLER_MAX_RUN_MINUTES % 60 == 0) snprintf(b, sizeof b, "%luh", (unsigned long)(SAMPLER_MAX_RUN_MINUTES / 60));
+    else snprintf(b, sizeof b, "%lum", (unsigned long)SAMPLER_MAX_RUN_MINUTES);
+    snprintf(text, sizeof text, "SAMP F%d %s /%s", sampler.fan, a, b);
+  } else {
+    int steps = sampler.everRan ? 4 : 2;
+    int step = (int)((nowMs / SAMPLE_INTERVAL_MS) % steps);
+    if (step == 0) {
+      snprintf(text, sizeof text, "Samp: %s", samplerWaitingFor(samplerConditions));
+    } else if (step == steps - 1) {
+      snprintf(text, sizeof text, "Next: fan %d", nextFan());
+    } else if (step == 1) {
+      formatDuration(sampler.lastRunMs / 1000, a, sizeof a);
+      snprintf(text, sizeof text, "Last F%d ran %s", sampler.fan, a);
+    } else {
+      formatDuration((nowMs - sampler.lastStopMs) / 1000, a, sizeof a);
+      snprintf(text, sizeof text, "Ended %s ago", a);
+    }
+  }
+  drawRow(row, text);
+}
+
+#else
+
+// Bluetooth build: no sampler.
+void initSamplerPins() {}
+const char* updateSampler(const AirReading&, uint32_t) {
+  return "";
+}
+bool samplerRunning() {
+  return false;
+}
+void startSamplerLog() {}
+void logSamplerRow(uint32_t, const UtcTime&, const AirReading&, const char*) {}
+
+#endif
+
+
+// =============================================================================
 //  Display (6 text rows, 10 px apart)
 // =============================================================================
 
@@ -1463,14 +1890,24 @@ void drawRow(int row, const char* text) {
 void drawDisplay(float leafMv, const AirReading& air, const UtcTime& utc,
                  const LeafWetness& w, const Durations& d,
                  const RainGauge& gauge, uint32_t nowMs) {
-  char text[28];
+  char text[40];
   char duration[12];  // longest is "49710d 23h"
 
   oled.clearBuffer();
 
   // Row 0: wet/dry state, warnings for missing SD card or GPS time,
-  // P<n> = number of connected Bluetooth peripherals, and which air sensor is
+  // P<n> = number of connected Bluetooth peripherals (SMP instead while the
+  // samplers are running in the ZEPHIRuS build), and which air sensor is
   // in use: SHT = SHT31 (shielded), BME = BME680 (in the box, fallback), or "--"
+#if ZEPHIRUS_SAMPLER
+  snprintf(text, sizeof text, "%s%s%s%s %s",
+           stateName(w.state),
+           sdCardReady ? "" : " !SD",
+           utc.valid ? "" : " !GPS",
+           samplerRunning() ? " SMP" : "",
+           air.source == AIR_SHT31 ? "SHT" : air.source == AIR_BME680 ? "BME"
+                                                                      : "--");
+#else
   snprintf(text, sizeof text, "%s%s%s P%d %s",
            stateName(w.state),
            sdCardReady ? "" : " !SD",
@@ -1478,6 +1915,7 @@ void drawDisplay(float leafMv, const AirReading& air, const UtcTime& utc,
            connectedPeripheralCount(),
            air.source == AIR_SHT31 ? "SHT" : air.source == AIR_BME680 ? "BME"
                                                                       : "--");
+#endif
   drawRow(0, text);
 
   // Row 1: leaf reading and dry baseline
@@ -1493,7 +1931,10 @@ void drawDisplay(float leafMv, const AirReading& air, const UtcTime& utc,
   }
   drawRow(2, text);
 
-  // Row 3: how long it has been wet or dry
+  // Row 3: the samplers (ZEPHIRuS build), otherwise how long it has been wet or dry
+#if ZEPHIRUS_SAMPLER
+  drawSamplerRow(3, nowMs);
+#else
   if (isWet(w)) {
     formatDuration(d.wetFor, duration, sizeof duration);
     snprintf(text, sizeof text, "Wet for %s", duration);
@@ -1504,6 +1945,7 @@ void drawDisplay(float leafMv, const AirReading& air, const UtcTime& utc,
     snprintf(text, sizeof text, "Dry since boot");
   }
   drawRow(3, text);
+#endif
 
   // While Wi-Fi is on, rows 4 and 5 say how to connect instead
   if (wifiIsOn()) {
@@ -1751,6 +2193,7 @@ void startSdCard() {
   appendToLogFile(CSV_HEADER);
   DEBUG_PRINT("# Logging to ");
   DEBUG_PRINTLN(logFileName);
+  startSamplerLog();
   diaryCardReady();
 }
 
@@ -1799,12 +2242,17 @@ void showBootSummary() {
   else snprintf(text, sizeof text, "GPS: time only");
   drawRow(3, text);
 
+#if ZEPHIRUS_SAMPLER
+  drawRow(4, "Samplers: off, ready");
+#else
   drawRow(4, bluetoothStarted ? "BLE: scanning" : "BLE: failed");
+#endif
   oled.sendBuffer();
   delay(4000);
 }
 
 void setup() {
+  initSamplerPins();  // motors off before anything else, including the long GPS wait
 #if defined(BOARD_RAK3312)
   setCpuFrequencyMhz(CPU_MHZ);
 #endif
@@ -1865,17 +2313,22 @@ void loop() {
   addSample(wetness, leafMv, gauge.tipsNow, nowMs);
   updateRainHistory(rainHistory, gauge.tipsNow, nowMs);
   Durations durations = computeDurations(wetness, nowMs);
+  const char* samplerEvent = updateSampler(air, nowMs);  // "" in the Bluetooth build
   updateDiary(leafMv, air, nowMs);
 
   char row[240];
   formatCsvRow(row, sizeof row, nowMs, utc, leafMv, wetness, air, durations, gauge, degreeDays.total);
   logLine(row);
 
+  logSamplerRow(nowMs, utc, air, samplerEvent);
+
+#if USE_BLUETOOTH
   char broadcast[32];
   formatBroadcast(broadcast, sizeof broadcast, wetness, rainHistory, nowMs);
   broadcastToPeripherals(broadcast);
   DEBUG_PRINT("# BLE tx: ");
   DEBUG_PRINTLN(broadcast);
+#endif
 
   drawDisplay(leafMv, air, utc, wetness, durations, gauge, nowMs);
 }

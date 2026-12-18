@@ -1,4 +1,6 @@
-# Rain Monitor
+# Rain Monitor / ZEPHIRuS sampler
+
+> **Two builds.** `#define ZEPHIRUS_SAMPLER` near the top of the sketch chooses what is compiled. **`1` (the default) is the ZEPHIRuS sampler build**: it switches two fan-motor samplers, **one at a time**, after rain and has **no Bluetooth**. **`0` is the rain monitor with the Bluetooth broadcast** and no sampler. Both are in the same sketch. See [ZEPHIRuS sampler](#zephirus-sampler).
 
 A WisBlock (RAK4631 or RAK3312 core) rainfall logger and monitor for vineyard disease-risk work. It records when it rains, how much, and how long the leaf surface stays wet, using two sources that cover each other's gaps:
 
@@ -25,7 +27,8 @@ The rain and wetness logic (v8, extended in v10) is deliberately simple: a **lev
 - Tipping bucket rain gauge (TR-525M) on `WB_IO3`: interrupt-driven tip counting with debounce, logged as tips per sample, running total, rainfall in mm and time since the last tip. A tip also counts as a rain signal for the state logic
 - UTC timestamps from a u-blox GPS on every row: startup blocks until the GPS has the date and time, and the OLED shows `Waiting for GPS fix` with the satellite count and time waited
 - One CSV row per sample, sent to the SD card (and Serial in debug mode)
-- Bluetooth central: connects to up to 4 Nordic UART peripherals and sends each a rain summary line after every sample (see [Bluetooth broadcast](#bluetooth-broadcast))
+- **ZEPHIRuS build:** two fan-motor samplers that take turns, started by rain, dryness and temperature, with every decision logged to `SAMPnnnn.CSV` and shown on the OLED (see [ZEPHIRuS sampler](#zephirus-sampler))
+- **Bluetooth build (`ZEPHIRUS_SAMPLER 0`):** Bluetooth central: connects to up to 4 Nordic UART peripherals and sends each a rain summary line after every sample (see [Bluetooth broadcast](#bluetooth-broadcast-zephirus_sampler-0-build-only))
 - A new SD file on every boot, so earlier logs are never touched
 - 128x64 OLED status display
 
@@ -36,7 +39,7 @@ The rain and wetness logic (v8, extended in v10) is deliberately simple: a **lev
 | ADS1115 + PHYTOS31 | Yes (spray bottle, and a real rain log, `WET0002.CSV`) |
 | Serial output | Yes |
 | GPS timestamps | Yes |
-| Bluetooth central + broadcast (v9) | Not yet. Compiled and the message values checked in a desktop test build only |
+| Bluetooth central + broadcast (v9; `ZEPHIRUS_SAMPLER 0` build) | Not yet. Compiled and the message values checked in a desktop test build only |
 | Wetness logic (v8) | Run live on the device: `WET0003.CSV` and `WET0011.CSV` (65 gauge tips, 6.5 mm) |
 | Activity rain signal and GPS wait (v10) | Replayed offline against three logs; GPS wait checked in a desktop test build only, not yet run live |
 | TR-525M rain gauge | Logged live in `WET0003.CSV` (one tip). Tip counting and debounce are also checked in a desktop test build |
@@ -44,6 +47,9 @@ The rain and wetness logic (v8, extended in v10) is deliberately simple: a **lev
 | SHT31-D air sensor, air-sensor fallback and `RAINLOG.TXT` diary | Not yet. Checked in a desktop test build with simulated sensors (SHT31 present, failing and recovering, missing; no card at start-up); not run on hardware |
 | Web page, Wi-Fi button and 5-minute Bluetooth scan limit (RAK3312) | Not yet. Checked in a desktop test build with stand-in `WiFi`, `WebServer` and `NimBLE` libraries (button toggling, page and downloads, shutdown, auto-off, scan stop); not run on hardware, and not compiled against the real ESP32 libraries |
 | Viewer Diary tab | Run with real tkinter against diaries from the desktop test build and a hand-made multi-start-up diary; not yet used with a diary from a real logger |
+| ZEPHIRuS sampler: conditions, motor switching, `SAMPnnnn.CSV`, OLED row, diary lines (nRF and ESP32 builds) | Not yet. Compiled and run in a desktop test build with simulated rain, temperature and air-sensor faults (start, 6 h limit, stop on rain, stop on cold and resume, BME680 buffer, sensor loss, fans alternating, the two pins never both active). The earlier build, with both motors together, was reported working on the RAK4631; the one-at-a-time version has not been run on hardware |
+| Both builds compile, and the rain log is identical with and without the sampler | Desktop test build only, with stand-in libraries, for both cores and both flag settings |
+| Viewer: Sampler tab and timeline shading | Run with real tkinter against logs from the desktop test build, not yet against a real `SAMPnnnn.CSV` |
 | RAK1921 OLED | Not yet |
 | microSD logging | Not yet |
 
@@ -98,7 +104,14 @@ SHT31-D    VIN     -> same 3.3 V pin as the ADS1115
 
 TR-525M    reed switch lead 1 -> WB_IO3
            reed switch lead 2 -> GND
+
+ZEPHIRuS   MOSFET switch channel 1 input -> WB_IO4   (fan 1; RAK3312: GPIO 42)
+(sampler)  MOSFET switch channel 2 input -> WB_IO5   (fan 2; RAK3312: GPIO 38)
+           MOSFET board GND -> WisBlock GND
+           fan motors powered from the battery through the MOSFET board
 ```
+
+**Sampler outputs.** The firmware drives a pin HIGH to run its motor and LOW to stop it (`SAMPLER_ON_LEVEL`; set it to `LOW` if your board switches on a low input). Both pins are set LOW before anything else in `setup()`, so the motors are off during the GPS wait and after every reset. Fit a pull-down resistor (for example 10 kOhm) on each MOSFET input so the motors also stay off while the core is resetting or being programmed. Power the motors from the battery, not from the WisBlock, and check the MOSFET board's input voltage range against 3.3 V logic. Only two of the board's four channels are used.
 
 **Connecting the SHT31-D.** The ADS1115 board is connected to the base board with a Qwiic cable plugged into the RAK13009. The SHT31-D joins the same bus: solder its four wires to a Qwiic cable (cut to length, or a Qwiic cable with one end removed) and connect them to the matching four ADS1115 pins. Qwiic colors are **black = GND, red = 3.3 V, blue = SDA, yellow = SCL**. The two boards then share the bus and power, so the SHT31-D needs nothing else. Every device on the bus has its own address (SHT31 `0x44`, ADS1115 `0x48`, OLED `0x3C`, BME680 `0x76`, GPS `0x42`), so they do not clash. Keep the cable short (under about 1 m) or the I2C signal degrades, and mount the sensor in a ventilated radiation shield, out of direct sun and rain. The SHT31-D's heater stays off.
 
@@ -147,7 +160,16 @@ All tunables are at the top of the sketch. Millivolt values are the sensor's out
 | `RAIN_GAUGE_PIN` | `WB_IO3` | Pin the rain gauge reed switch is wired to |
 | `RAIN_GAUGE_MM_PER_TIP` | 0.1 | Rainfall per tip. 0.1 mm for the TR-525M |
 | `TIP_DEBOUNCE_MS` | 50 | Closures this soon after a counted tip are ignored |
-| `MAX_PERIPHERALS` | 4 | Bluetooth peripherals the logger stays connected to |
+| `ZEPHIRUS_SAMPLER` | 1 | **Build flag.** 1 = sampler build, no Bluetooth. 0 = Bluetooth broadcast build, no sampler |
+| `MAX_PERIPHERALS` | 4 | Bluetooth peripherals the logger stays connected to (Bluetooth build) |
+| `SAMPLER_PINS` | `WB_IO4`, `WB_IO5` | The two MOSFET inputs: fan 1 and fan 2. Never both on at once |
+| `SAMPLER_ON_LEVEL` | `HIGH` | Pin level that runs a motor |
+| `SAMPLER_MIN_RAIN_24H_MM` | 2.5 | Start only if at least this much rain fell in the last 24 hours |
+| `SAMPLER_MIN_DRY_MINUTES` | 120 | ...and at least this long has passed since the last rain signal |
+| `SAMPLER_MAX_RUN_MINUTES` | 360 | Run at most this long (a budget refilled by the next rain) |
+| `SAMPLER_FREEZING_C` | 0 | Stop at or below this air temperature (SHT31) |
+| `SAMPLER_BME_BUFFER_C` | 3 | Added to the limit when only the BME680 (inside the warm box) is available |
+| `SAMPLER_WARM_MARGIN_C` | 0.5 | Extra margin needed to start (not to keep running), so the motors do not chatter around freezing |
 | `RAIN_HISTORY_HOURS` | 24 | Window for the rain total in the broadcast |
 | `DEGREE_DAY_BASE_C` | 0 | Degree-days count air temperature above this |
 | `SHT31_I2C_ADDRESS` | `0x44` | Use `0x45` if the SHT31-D's ADR pad is tied high |
@@ -262,11 +284,81 @@ Wi-Fi also switches itself off after `WIFI_AUTO_OFF_MINUTES` (30) without any re
 
 The sketch uses `WB_SW1`, the user button on the RAK19001 base board. RAK's documentation lists that button for the RAK4631 and RAK11200 cores, and the RAK3312 datasheet does not give the pin a GPIO number, so **it is not confirmed that the button reaches the RAK3312.** If the Wi-Fi never starts when you press it:
 
-- check whether your board package defines `WB_SW1` (the sketch compiles either way). If it does not, the sketch falls back to GPIO 38 (`WB_IO5`), active low, with the internal pull-up;
-- if neither works, wire a push button between `WB_IO5` and GND (any other free pin works too: set `WIFI_BUTTON_PIN`);
+- check whether your board package defines `WB_SW1` (the sketch compiles either way). If it does not, the sketch falls back to GPIO 21 (`WB_IO1`), active low, with the internal pull-up (`WB_IO5` is a sampler motor pin);
+- if neither works, wire a push button between `WB_IO1` and GND (any other free pin works too: set `WIFI_BUTTON_PIN`);
 - if your button is active high, set `WIFI_BUTTON_PRESSED` to `HIGH`.
 
 This is untested on hardware.
+
+## ZEPHIRuS sampler
+
+In the default build (`ZEPHIRUS_SAMPLER 1`) the logger also controls two fan-motor samplers. **Only one fan runs at a time** (together they cannot draw enough power for the airflow), and the two take turns. **Bluetooth is not compiled in** in this build. Set `ZEPHIRUS_SAMPLER` to `0` for the rain monitor with the Bluetooth broadcast (no sampler); all the Bluetooth code is still in the sketch.
+
+### Which fan, and when
+
+- **Fan 1** (WB_IO4) takes the first sampling after power-on. After each rain, the **other fan** takes the next one, so they alternate: 1, 2, 1, 2...
+- A sampling event is a start that follows rain. If the cold interrupts a run and it carries on later (same rain, run time left in the budget), it **keeps the same fan**, so one rain is sampled on one fan. A run that rain itself interrupts counts as that fan's turn, and the next start uses the other fan.
+- The other fan is switched off *before* the next is switched on, so the pins are never both active, even for an instant.
+- The turn order restarts at fan 1 after a reset (it is not stored), so after a power cycle fan 1 is used first again.
+- The CSV, the diary, the OLED and the viewer all say which fan ran and for how long (below).
+
+### When a fan runs
+
+The next fan starts when **all** of these are true (checked every 10 seconds):
+
+1. It is **not raining**: the leaf state is not `RAIN` and there is no rain signal in this sample.
+2. At least **2.5 mm** of rain fell in the last 24 hours (the gauge total).
+3. At least **2 hours** have passed since the last rain signal (leaf or gauge). A rain event counts as ended at its last rain signal.
+4. The air is **above freezing**: above 0.5 degC by the SHT31, or above 3.5 degC by the BME680 (which sits inside the warm box, so it gets a 3 degC buffer; the 0.5 degC is a start margin). If no air sensor works, no fan starts.
+5. The run time allowed has not been used up (see below).
+
+The running fan stops when any of these happens:
+
+- it **starts to rain** (any rain signal, or the state becomes `RAIN`);
+- the air temperature **falls to freezing** (0 degC by the SHT31, 3 degC by the BME680) **or cannot be read**;
+- they have run for **6 hours**.
+
+Conditions 2 and 3 are only needed to start. Once running, the motors are not stopped if the 24-hour rain total slides below 2.5 mm.
+
+**Run budget (an interpretation to check).** "Up to 6 hours" is applied as a budget of 6 hours of fan time **per rain**. A run that the cold cuts short resumes when it warms up and uses what is left. A finished 6-hour run is not repeated until it has rained again. Any new rain signal refills the budget, so if a shower stops a run and the conditions are met again two dry hours later, there is a fresh 6 hours.
+
+**Rain total is since power-on.** The gauge total and "time since rain" restart at zero on a reset, so after a power loss the samplers cannot start until 2.5 mm has fallen since the restart.
+
+### What you see
+
+- **OLED row 0** shows `SMP` while a fan runs. **Row 3** (the wet/dry time row of the other build) is the sampler row: while running, `SAMP F2 1h 12m /6h` (`F2` = fan 2); otherwise it cycles every 10 seconds through what is missing first (`Samp: low 24h rain`, `Samp: rain too recent`, `Samp: too cold`, `Samp: raining`, `Samp: no air temp`, `Samp: run limit used`), which fan ran last and for how long (`Last F1 ran 2h 10m`), how long ago it ended (`Ended 3h 05m ago`) and which fan is next (`Next: fan 2`). The start-up summary says `Samplers: off, ready`.
+- **`SAMPnnnn.CSV`**, one row per sample, with the **same number** as the `RAINnnnn.CSV` it belongs to (a new pair on every boot or card insertion).
+- **The diary** (`RAINLOG.TXT`) gets a line for every start (which fan, and the rain, dryness and temperature that allowed it) and every stop (which fan, the reason, the run time, and the running totals for fan 1 and fan 2), and the hourly note says which fan is running, or what the last run was, which fan is next and why it is waiting.
+
+### `SAMPnnnn.CSV` columns
+
+| # | Column | Description |
+|---|---|---|
+| 1-2 | `date`, `time` | UTC, from the GPS-synchronized clock |
+| 3 | `uptime_s` | Seconds since power-on |
+| 4 | `sampler` | `1` while a fan is on, `0` when off (the state after this sample's decision) |
+| 5 | `fan` | Which fan is on: `1`, `2`, or `0` when none |
+| 6 | `event` | `START` on the row where they start, or `STOP_RAIN`, `STOP_COLD`, `STOP_NO_TEMP`, `STOP_TIME_UP` where they stop. Empty otherwise |
+| 7 | `waiting_for` | `running`, or the first condition not met: `raining`, `low 24h rain`, `rain too recent`, `no air temp`, `too cold`, `run limit used` |
+| 8-12 | `not_raining`, `rain24h_ok`, `dry_long_ok`, `temp_ok`, `budget_ok` | `1` when that condition is met at this sample |
+| 13 | `rain_24h_mm` | Gauge rainfall over the last 24 hours (since power-on if less) |
+| 14 | `since_rain_s` | Seconds since the last rain signal; **`-1` if none since power-on** (the RAIN file uses 0 for that) |
+| 15 | `temp_c` | Air temperature used for the decision (`nan` if none) |
+| 16 | `temp_limit_c` | The limit it was compared with: 0 or 3, plus 0.5 while not running |
+| 17 | `air_sensor` | `SHT31`, `BME680` or `none` |
+| 18 | `run_s` | Seconds the current run has lasted (0 when off) |
+| 19 | `budget_used_s` | Fan time used since the last rain, including the current run |
+| 20 | `total_run_s` | Fan time since power-on (both fans), including the current run |
+| 21-22 | `fan1_run_s`, `fan2_run_s` | Run time of each fan since power-on, including the current run |
+| 23 | `runs` | Number of runs started since power-on |
+
+The row where a run stops shows `sampler` 0, `fan` 0 and `run_s` 0, with the stop reason in `event`. Logs written before the fans took turns have no `fan` column; the viewer shows those runs as "both fans (older log)". If the card is removed and put back mid-run, the new `SAMPnnnn.CSV` starts with `sampler` 1 and no `START` event.
+
+### Safety notes
+
+- The fans are switched off at every reset and before the GPS wait, but nothing outside the sketch enforces the 6-hour limit. If the program hangs while they are on, they stay on until the next reset. Consider a hardware timer or a fuse if that matters.
+- The decision is made once per 10-second sample, so a start or stop can be up to about 10 seconds late.
+- Everything above is untested on hardware.
 
 ## Output
 
@@ -328,7 +420,7 @@ RAIN MONITOR STARTED
 
 The "why it started" line is a best guess from the processor's reset flags (the nRF52840 cannot distinguish a power dip from a normal power-on). The GPS position is refreshed only when the GPS is awake, at start-up and at each clock re-sync.
 
-### Bluetooth broadcast
+### Bluetooth broadcast (`ZEPHIRUS_SAMPLER 0` build only)
 
 The logger is a BLE **central**: it scans for devices that offer the Nordic UART service, connects to up to `MAX_PERIPHERALS` (4) of them, and after every sample writes each one a single line (10 s apart by default):
 
@@ -429,6 +521,7 @@ pip install -r viewer/requirements.txt
 python viewer/rain_monitor_viewer.py                     # then Open CSV...
 python viewer/rain_monitor_viewer.py RAIN0003.CSV        # open a log directly
 python viewer/rain_monitor_viewer.py RAIN0003.CSV --diary RAINLOG.TXT   # and a diary
+python viewer/rain_monitor_viewer.py RAIN0003.CSV --sampler SAMP0003.CSV # normally found by itself
 python viewer/rain_monitor_viewer.py RAIN0003.CSV --png plots/   # no window: save every plot as a PNG
 ```
 
@@ -439,6 +532,7 @@ tkinter comes with most Python installs (on Debian/Ubuntu: `sudo apt install pyt
 | Help | What the device measures, the color key, a glossary, and a guide to each tab |
 | Overview | The log in plain words, a summary (rain, wet time, events, air) and a day-by-day table |
 | Timeline | Leaf reading shaded by state (RAIN, WET, DEW) with gauge tips, rain per 10 minutes and the running total, the rain evidence the firmware sees, and the air |
+| Sampler | The ZEPHIRuS samplers: a table of runs (which fan, start, end, minutes, why it ended, rain and air at the start) and a plot with fan 1 runs shaded green and fan 2 runs purple over rain per 10 minutes, the 24-hour rain total, air temperature against the limit the logger used, and strips showing when each fan ran and which of the start conditions were met at each moment. Loads by itself when `SAMPnnnn.CSV` is next to the `RAINnnnn.CSV` you open (same number); you can also choose one with **Open sampler log...** or open a `SAMP` file directly. The Overview gains a paragraph on the samplers, and the Timeline gets green/purple shading and a samplers strip. The Overview lists run time per fan |
 | Diary | The logger's diary (`RAINLOG.TXT`). A list of start-ups (when, why, which CSV file, how many sensors were missing), and below it the details of the one you select: position, sensors, settings and every event until the next start-up, with filters (hourly checks, leaf changes, sensors, Bluetooth, GPS, memory card, Wi-Fi). It loads by itself when `RAINLOG.TXT` is in the same folder as the CSV you open, the start-up that wrote the open log is highlighted and selected, and **Open diary...** loads one from anywhere. Times are shown in your local offset |
 | Rain events | Every rain event with its tips, duration, how many minutes the leaf noticed the rain before the gauge did, and a zoomed plot of the one you click. Events with no tip are the light rain or drizzle the gauge missed (or false alarms) |
 | Rain intensity | Leaf zig-zag against the gauge's rain rate, and hour by hour |
@@ -462,6 +556,7 @@ Every plot has the matplotlib toolbar (zoom, pan, save as PNG). The "Tune the de
 - **Rain gauge counts are since boot.** A reset sets `tips_total` and `rain_mm` back to zero. A bucket that has not yet tipped holds some water, so the log lags the actual rain by up to 0.1 mm and by the time the next tip takes.
 - **No real-time clock.** Durations and `uptime_s` restart at every reset, and so do the baseline and totals. Real dates come from the GPS, and startup waits for it.
 - **GPS sleeps to save power.** After the first fix the GPS is put into its backup (off) mode, which saves roughly 25-40 mA, and timestamps come from the internal clock (about a second of drift per day). Every `GPS_RESYNC_MINUTES` it wakes and corrects the clock, usually within a minute or two, then sleeps again. If a wake-up gets no fix the clock keeps running and the GPS tries again after `GPS_RETRY_MINUTES`. This is checked in a desktop test build only; if your module takes much longer than a minute to wake, raise `GPS_SYNC_TIMEOUT_S`.
+- **Sampler:** see the safety notes under [ZEPHIRuS sampler](#zephirus-sampler). The 24-hour rain total restarts at zero on a reset.
 - **Wi-Fi has no password** and pauses sampling while a file downloads (see [Web page](#web-page-rak3312-only)).
 - **After the first 5 minutes the RAK3312 does not scan for Bluetooth receivers**, so a receiver that drops out is not reconnected until the logger restarts.
 - **No GPS, no logging.** Startup blocks until the GPS has the date and time, so a missing or blocked antenna stops the logger after boot.
@@ -484,6 +579,9 @@ Every plot has the matplotlib toolbar (zoom, pan, save as PNG). The "Tune the de
 | OLED row 0 ends in `BME` when you expected `SHT` | The SHT31 is not answering; see the diary for when it last switched. |
 | `# GPS not found` | Module and I2C wiring. The logger stops with this message, because every row needs a timestamp. |
 | `# No SD card; logging starts when one is inserted` / `!SD` on OLED | No card detected on the RAK15002 card-detect switch (WB_IO6, low when inserted). Insert one; logging starts about a second later in a new file. |
+| Fans never start (ZEPHIRuS build) | Open the Sampler tab, or read `waiting_for` in `SAMPnnnn.CSV` / OLED row 3: it names the first missing condition. Remember the rain total counts from power-on. |
+| A fan runs when it should not, or both run | Check `SAMPLER_ON_LEVEL` against your MOSFET board, and fit pull-downs on the two inputs. |
+| Fan stops and starts around dawn | Expected near freezing: the limit to start is 0.5 degC higher than to stop, and the 6 hour budget still applies. |
 | Button does nothing / no `RainMonitor-XXXX` network (RAK3312) | `WB_SW1` may not be connected on the RAK3312; see [the button](#the-button). Wait a few seconds after pressing. Check the OLED rows 4-5 and the diary for "Wi-Fi and web page turned on". |
 | Phone joins `RainMonitor-XXXX` but the page does not open | Use the address `http://192.168.4.1` (not https). Turn off mobile data, and keep the connection when the phone says there is no internet. |
 | Rows missing from the CSV around a Wi-Fi visit | Expected: a download pauses sampling. |
@@ -495,7 +593,7 @@ Every plot has the matplotlib toolbar (zoom, pan, save as PNG). The "Tune the de
 | State stuck on `DRY` during rain | Check `above_base_mv` and `rise10m_mv`. Wetting needs `WET_ON_MV` above baseline; light rain that never gets there stays `DRY` but still logs `rain_sig`. |
 | State stuck on a wet state for hours | Normal after rain: it ends only when `above_base_mv` falls below `WET_OFF_MV`. If the sensor has not truly dried, the baseline may also be stale: restart to re-learn it on a dry sensor. |
 | `tips_total` stays 0 in rain | Switch wiring (WB_IO3 and GND), and that the funnel is level and unblocked. Short the two leads together and confirm a tip is counted. |
-| Peripheral never connects | It must advertise the Nordic UART service. `P<n>` on OLED row 0 is the number connected (max 4). |
+| Peripheral never connects (Bluetooth build) | It must advertise the Nordic UART service. `P<n>` on OLED row 0 is the number connected (max 4). |
 | Last field of the Bluetooth line stays 0 after rain | It reads 0 for `RAIN_HOLD_MS` (30 minutes) after the last rain signal. For bench tests set `RAIN_HOLD_MS` to 2 minutes. The leaf signal itself clears within about a minute of the last drop landing (`ZIGZAG_SAMPLES`), but the 10-minute rise test can hold on for up to 10 minutes after a rise. |
 | Receiver shows 4294967295 for "no rain yet" | The logger sends `-1`. Store that field in a signed variable (`long` or `int32_t`) on the receiver, and compare with the `# BLE tx:` line the logger prints to Serial (`DEBUG 1`). |
 | Stuck on `Waiting for GPS fix` | The GPS needs a clear sky view. Check the satellite count on the display, and allow several minutes for a first fix. |
